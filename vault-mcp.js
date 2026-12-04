@@ -1,4 +1,4 @@
-// forgejo-vault-mcp v5.0.0
+// forgejo-vault-mcp v5.0.1
 // A stateless MCP server that exposes an Obsidian vault stored in a
 // Forgejo / Gitea / Codeberg git repository to any MCP client.
 //
@@ -46,7 +46,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 import { pathToFileURL } from "node:url";
 
-const VERSION = "5.0.0";
+const VERSION = "5.0.1";
 
 const env = process.env;
 const REPO = (env.VAULT_REPO || "").trim();
@@ -838,8 +838,11 @@ async function searchVault({ query, path, limit }) {
     return matchLines(p, text, q);
   });
 
+  // Names are matched below the searched folder, so that narrowing to a folder
+  // does not turn the folder's own name into a match for every file in it.
+  const below = (p) => (folder && p !== folder ? p.slice(folder.length + 1) : p);
   const nameHits = scoped
-    .filter(([p]) => p.toLowerCase().includes(q))
+    .filter(([p]) => below(p).toLowerCase().includes(q))
     .map(([p]) => p + " (file name match)");
   const hits = nameHits.concat(perNote.flat());
   const out = [

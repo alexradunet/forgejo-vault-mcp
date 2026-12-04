@@ -581,6 +581,11 @@ test("search_vault gives the same answer without the archive", async () => {
     "Notes/n00.md:2: a NEEDLE here\nNotes/n10.md:2: a NEEDLE here\nNotes/n20.md:2: a NEEDLE here"
   );
   assert.equal(await call(mod, "search_vault", { query: "zzz" }), 'No matches for "zzz" in 32 notes.');
+  // File names are matched below the searched folder, not on the folder's own name.
+  assert.equal(await call(mod, "search_vault", { query: "notes", path: "Notes" }), 'No matches for "notes" in 30 notes under Notes.');
+  assert.equal(await call(mod, "search_vault", { query: "N07", path: "Notes" }), "Notes/n07.md (file name match)");
+  assert.equal(await call(mod, "search_vault", { query: "name", path: "Other/needle-in-name.md" }), "Other/needle-in-name.md (file name match)");
+  assert.match(await call(mod, "search_vault", { query: "other/needle" }), /^Other\/needle-in-name\.md \(file name match\)/);
   await fails(call(mod, "search_vault", { query: "  " }), /must not be empty/);
   assert.equal(v.count("GET " + ROOT + "/raw/"), 32, "later searches reuse the cache");
 });
