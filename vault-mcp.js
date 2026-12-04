@@ -1,4 +1,4 @@
-// forgejo-vault-mcp v5.0.1
+// forgejo-vault-mcp v5.0.2
 // A stateless MCP server that exposes an Obsidian vault stored in a
 // Forgejo / Gitea / Codeberg git repository to any MCP client.
 //
@@ -46,7 +46,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 import { pathToFileURL } from "node:url";
 
-const VERSION = "5.0.1";
+const VERSION = "5.0.2";
 
 const env = process.env;
 const REPO = (env.VAULT_REPO || "").trim();
@@ -77,6 +77,7 @@ const CACHE_MAX_CHARS = 32 * 1024 * 1024; // note-content cache
 const CACHE_MAX_FILE_CHARS = 1024 * 1024;
 const GET_ATTEMPTS = 3;
 const WRITE_ATTEMPTS = 3;
+const RACE_ATTEMPTS = 5; // sends of one commit that keeps losing the race for the branch
 
 const REPO_API = "/api/v1/repos/" + REPO;
 const CONFIG_ERROR = configError();
@@ -241,7 +242,11 @@ async function failureText(res) {
   } catch {
     /* not JSON */
   }
-  return String(message || text || res.statusText).slice(0, 300);
+  // The host's own text can name where it stores the repository; drop any
+  // absolute path before the message travels to a client.
+  return String(message || text || res.statusText)
+    .replace(/(^|\s)\/\S+/g, "$1[path]")
+    .slice(0, 300);
 }
 
 // One request to the git host. GETs are retried on network errors, 429 and
@@ -547,17 +552,48 @@ function stateText(state, path) {
   return text;
 }
 
+// Two commits were made at once and the other one moved the branch first. The
+// host rejected our push, so nothing changed and sending it again is safe; if
+// the other commit touched the same file, the resend fails on its blob sha.
+// The host reports this as 403 or 500 depending on the moment and the method.
+const isBranchRace = (e) =>
+  e instanceof ForgejoError && /cannot lock ref|non-fast-forward|PushOutOfDate/i.test(e.message);
+
+// Commits of this instance are made one at a time, so that parallel tool calls
+// do not race each other for the branch. It orders calls and holds no data.
+let commitQueue = Promise.resolve();
+function inTurn(fn) {
+  const run = commitQueue.then(fn);
+  commitQueue = run.catch(() => {});
+  return run;
+}
+
 // One commit touching one file. Returns the short commit sha ("" if unknown).
-async function commitFile(method, path, message, fields) {
-  try {
-    const out = await api(contentsUrl(path), {
-      method,
-      body: { branch: await branch(), message, ...fields },
-    });
-    return String(out?.commit?.sha || "").slice(0, 7);
-  } finally {
-    markWritten();
-  }
+// A commit that lost the race for the branch (to another instance or device)
+// is sent again after a growing, random wait.
+function commitFile(method, path, message, fields) {
+  return inTurn(async () => {
+    try {
+      for (let attempt = 1; ; attempt++) {
+        try {
+          const out = await api(contentsUrl(path), {
+            method,
+            body: { branch: await branch(), message, ...fields },
+          });
+          return String(out?.commit?.sha || "").slice(0, 7);
+        } catch (e) {
+          if (!isBranchRace(e)) throw e;
+          // A plain Error: the callers' own retry loops must not multiply this one.
+          if (attempt >= RACE_ATTEMPTS) {
+            throw new Error("The vault was busy with other writes and this one was not applied; send it again.");
+          }
+          await sleep(100 * 2 ** (attempt - 1) * (1 + Math.random()));
+        }
+      }
+    } finally {
+      markWritten();
+    }
+  });
 }
 
 const commitNote = (commit) => (commit ? " (commit " + commit + ")" : "");

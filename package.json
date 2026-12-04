@@ -1,6 +1,6 @@
 {
   "name": "forgejo-vault-mcp",
-  "version": "5.0.1",
+  "version": "5.0.2",
   "description": "Stateless MCP server for an Obsidian vault stored on Forgejo / Gitea / Codeberg",
   "license": "MIT",
   "private": true,

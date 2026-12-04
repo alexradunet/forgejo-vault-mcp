@@ -28,7 +28,8 @@ The data it guards is someone's personal notes: a bug here loses or leaks them.
    JavaScript ESM, no TypeScript. Must run on Node 20.
 3. **Stateless.** No sessions, no database, no files. Module-level memory may be
    used only as a cache that is safe to lose at any moment and safe to share
-   between concurrent requests.
+   between concurrent requests, or to put this instance's commits in order
+   (`commitQueue`, which holds no data).
 4. **Importing the module must have no side effects** beyond reading `process.env`:
    no network calls, no server start (the standalone server is guarded by the
    `process.argv[1]` check).
@@ -71,9 +72,12 @@ Clients register tool names and schemas, so treat them as a public API.
 
 1. **Only a 404 means "the file does not exist."** Any other failure of the
    existence check is an error and must stop the write.
-2. **Never blindly resend a write.** `forgejo()` retries writes only on 429. After a
-   network error or 5xx the commit may have landed: read the file again and
-   compare before deciding (see `putNote`, `deleteNote`, `moveNote`).
+2. **Never blindly resend a write.** `forgejo()` retries writes only on 429, and
+   `commitFile()` resends only a commit the host rejected because another commit
+   moved the branch first (`isBranchRace`: the push was refused, nothing
+   changed). After any other network error or 5xx the commit may have landed:
+   read the file again and compare before deciding (see `putNote`,
+   `deleteNote`, `moveNote`).
 3. **All updates are read-modify-write with the blob sha.** On a conflict, read
    again and recompute; never overwrite with stale content.
 4. **Never round-trip file content through a string unless it is proven UTF-8**

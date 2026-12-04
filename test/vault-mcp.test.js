@@ -24,10 +24,27 @@ Object.assign(process.env, {
 const blobSha = (buf) =>
   createHash("sha1").update("blob " + buf.length + "\0").update(buf).digest("hex");
 
+// What Codeberg answers to the commit that loses when two are made at once:
+// 403 "cannot lock ref" (seen on 2026-12-04), or 500 "PushOutOfDate" when the
+// loser pushes a moment later and for DELETE (Forgejo's handlers, read in source).
+const raceRejected = (status) =>
+  new Response(
+    JSON.stringify({
+      message:
+        status === 403
+          ? "PushRejected Error: exit status 1 - remote: error: cannot lock ref 'refs/heads/main': " +
+            "is at 6103be3 but expected 2b9dd40 To /mnt/storage/git/owner/vault.git"
+          : "PushOutOfDate Error: exit status 1: To /mnt/storage/git/owner/vault.git " +
+            "! [rejected] abc -> main (non-fast-forward)",
+    }),
+    { status, headers: { "content-type": "application/json" } }
+  );
+
 function makeVault(initial = {}, opts = {}) {
   const v = {
     files: new Map(Object.entries(initial).map(([p, c]) => [p, Buffer.from(c)])),
     commits: 0,
+    races: 0, // commits rejected because the branch moved under them
     log: [], // "METHOD /decoded/path"
     hooks: [], // (method, path, body) => Response | undefined ; consumed when it answers
     opts,
@@ -143,6 +160,16 @@ function makeVault(initial = {}, opts = {}) {
     const body = init.body ? JSON.parse(init.body) : undefined;
     v.log.push(method + " " + path);
     assert.equal(init.headers.Authorization, "token host-token");
+    // A commit takes time on a real host; one that finds the branch moved when
+    // it is ready to push is rejected and changes nothing.
+    if (method !== "GET" && v.opts.commitMs) {
+      const seen = v.commits;
+      await new Promise((r) => setTimeout(r, v.opts.commitMs));
+      if (v.commits !== seen) {
+        v.races++;
+        return raceRejected(403);
+      }
+    }
     for (let i = 0; i < v.hooks.length; i++) {
       const answer = v.hooks[i](method, path, body, (m = method, p = path, b = body) =>
         respond(m, p, url, b)
@@ -367,6 +394,76 @@ test("append_note: a write that really failed is sent again, once", async () => 
   await call(mod, "append_note", { path: "a.md", content: "entry\n" });
   assert.equal(v.text("a.md"), "base\nentry\n");
   assert.equal(v.count("PUT"), 2);
+});
+
+const loseRace = (status) => (m) => (m === "GET" ? undefined : raceRejected(status));
+
+test("a commit that loses the race for the branch is sent again", async () => {
+  const v = makeVault({ "a.md": "base\n", "b.md": "x", "d.md": "y" });
+  const mod = await load();
+  v.hooks.push(loseRace(403));
+  assert.match(await call(mod, "write_note", { path: "a.md", content: "new\n" }), /^Updated a\.md \(commit/);
+  assert.equal(v.text("a.md"), "new\n");
+  assert.equal(v.count("PUT"), 2);
+
+  v.hooks.push(loseRace(500)); // the later-push form of the same race
+  await call(mod, "move_note", { old_path: "b.md", new_path: "c.md" });
+  assert.equal(v.text("c.md"), "x");
+  assert.ok(!v.files.has("b.md"));
+
+  v.hooks.push(loseRace(500)); // DELETE always reports it as 500
+  assert.match(await call(mod, "delete_note", { path: "d.md" }), /^Deleted d\.md \(commit/);
+  assert.equal(v.count("DELETE"), 2);
+});
+
+test("append_note: the commit that won the race changed the same note", async () => {
+  const v = makeVault({ "a.md": "base\n" });
+  const mod = await load();
+  v.hooks.push((m) => {
+    if (m !== "PUT") return undefined;
+    v.push("a.md", "base\nfrom phone\n");
+    return raceRejected(403);
+  });
+  await call(mod, "append_note", { path: "a.md", content: "from claude\n" });
+  assert.equal(v.text("a.md"), "base\nfrom phone\nfrom claude\n");
+});
+
+test("parallel writes to one instance are committed one at a time", async () => {
+  const v = makeVault({}, { commitMs: 15 });
+  const mod = await load();
+  const names = ["a", "b", "c", "d", "e", "f"];
+  await Promise.all(names.map((n) => call(mod, "write_note", { path: n + ".md", content: n })));
+  assert.equal(v.races, 0);
+  assert.equal(v.commits, names.length);
+  for (const n of names) assert.equal(v.text(n + ".md"), n);
+});
+
+test("a branch that keeps moving ends in an error the model can act on", async () => {
+  const v = makeVault({ "a.md": "base\n" });
+  const mod = await load();
+  for (let i = 0; i < 5; i++) v.hooks.push(loseRace(403));
+  await fails(call(mod, "write_note", { path: "a.md", content: "new\n" }), /was not applied; send it again/);
+  assert.equal(v.text("a.md"), "base\n");
+  assert.equal(v.count("PUT"), 5);
+});
+
+test("a refused write is not resent, and the host's storage path is not passed on", async () => {
+  const v = makeVault({ "a.md": "base\n" });
+  const mod = await load();
+  v.hooks.push((m) =>
+    m === "PUT"
+      ? new Response(JSON.stringify({ message: "pre-receive hook declined To /mnt/storage/git/owner/vault.git" }), {
+          status: 403,
+        })
+      : undefined
+  );
+  const error = await call(mod, "write_note", { path: "a.md", content: "new\n" }).then(
+    () => null,
+    (e) => e
+  );
+  assert.match(error.message, /pre-receive hook declined To \[path\]/);
+  assert.doesNotMatch(error.message, /\/mnt\//);
+  assert.equal(v.count("PUT"), 1);
 });
 
 test("append_note refuses to touch a binary file", async () => {
