@@ -1,0 +1,14 @@
+{
+  "name": "forgejo-vault-mcp",
+  "version": "5.0.0",
+  "description": "Stateless MCP server for an Obsidian vault stored on Forgejo / Gitea / Codeberg",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "main": "vault-mcp.js",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "start": "node vault-mcp.js",
+    "test": "node --test"
+  }
+}

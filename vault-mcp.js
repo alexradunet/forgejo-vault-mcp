@@ -1,64 +1,148 @@
-// forgejo-vault-mcp v4.0.0
+// forgejo-vault-mcp v5.0.0
 // A stateless MCP server that exposes an Obsidian vault stored in a
 // Forgejo / Gitea / Codeberg git repository to any MCP client.
 //
 // Design goals:
 //   - ONE file, plain JavaScript (ESM), ZERO npm dependencies, no build step.
-//   - Stateless MCP Streamable HTTP (spec 2025-06-18): plain JSON responses,
-//     POST-only, 202 for notifications -> runs on any scale-to-zero platform.
+//   - Stateless MCP Streamable HTTP: plain JSON responses, POST-only, 202 for
+//     notifications -> runs on any scale-to-zero platform.
 //   - Git-native: every write is a real commit; history is the audit log.
 //
-// The handler is shaped for Scaleway Serverless Functions (Node.js runtime).
-// Event:  { httpMethod, headers, body, isBase64Encoded, path, ... }
-// Result: { statusCode, body: string, headers }
-// For other runtimes, wrap handle(event) in a fetch adapter (see README).
+// Two ways to run it:
+//   1. Scaleway Serverless Functions (Node.js runtime): handler "<file>.handle".
+//      Event:  { httpMethod, headers, body, isBase64Encoded, ... }
+//      Result: { statusCode, body: string, headers }
+//   2. Anywhere Node >= 20 runs:  node vault-mcp.js
+//      Starts a plain HTTP server on HOST:PORT (default 127.0.0.1:8787) around
+//      the same handle(). Put TLS in front of it before exposing it.
 //
 // Environment variables:
 //   Required:
 //     VAULT_REPO      "owner/repo" of the vault repository
-//     FORGEJO_TOKEN   (secret) fine-grained token with read/write on that repo
+//     FORGEJO_TOKEN   (secret) token with read/write on that repo only
 //     MCP_API_KEY     (secret) Bearer key clients must present
 //                     (generate with: openssl rand -hex 32)
 //   Optional:
 //     FORGEJO_URL       default "https://codeberg.org" (any Forgejo/Gitea)
-//     VAULT_BRANCH      default: auto-detected from the repository
+//     VAULT_BRANCH      default: the repository's default branch
 //     VAULT_TZ          default "Europe/Bucharest" (timezone for daily notes)
 //     JOURNAL_TEMPLATE  default "Journal/{Y}/{M}/{Y}-{M}-{D}.md"
-//                       daily-note path template; {Y} {M} {D} are placeholders
+//                       daily-note path; must contain {Y}, {M} and {D}
+//     VAULT_READONLY    "1" hides and refuses every tool that writes
 //     MCP_INSTRUCTIONS  default: generic guidance text sent to the client
+//     PORT, HOST        only for `node vault-mcp.js`
 //
-// Security model: the endpoint must be reachable by MCP clients, so guard it
-// with MCP_API_KEY. Every request without the exact Bearer key gets a 401
-// before the code touches the git host. Scope the host token to one repo.
+// Smoke test:
+//   curl -s "$URL" -H "Authorization: Bearer $MCP_API_KEY" \
+//     -H "Content-Type: application/json" \
+//     -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"vault_stats","arguments":{}}}'
+//
+// Security model: the endpoint must be reachable by MCP clients, so it guards
+// itself with MCP_API_KEY: a request without the exact Bearer key gets a 401
+// before the code touches the git host. Note paths are validated so that no
+// tool call can address anything outside the vault repository.
 
-const REPO = process.env.VAULT_REPO || "";
-const FORGEJO_URL = process.env.FORGEJO_URL || "https://codeberg.org";
-const TOKEN = process.env.FORGEJO_TOKEN || "";
-const API_KEY = process.env.MCP_API_KEY || "";
-const TZ = process.env.VAULT_TZ || "Europe/Bucharest";
-const JOURNAL_TEMPLATE =
-  process.env.JOURNAL_TEMPLATE || "Journal/{Y}/{M}/{Y}-{M}-{D}.md";
+import { createHash, timingSafeEqual } from "node:crypto";
+import { gunzipSync } from "node:zlib";
+import { pathToFileURL } from "node:url";
+
+const VERSION = "5.0.0";
+
+const env = process.env;
+const REPO = (env.VAULT_REPO || "").trim();
+const FORGEJO_URL = (env.FORGEJO_URL || "https://codeberg.org").trim().replace(/\/+$/, "");
+const TOKEN = env.FORGEJO_TOKEN || "";
+const API_KEY = env.MCP_API_KEY || "";
+const TZ = env.VAULT_TZ || "Europe/Bucharest";
+const JOURNAL_TEMPLATE = env.JOURNAL_TEMPLATE || "Journal/{Y}/{M}/{Y}-{M}-{D}.md";
+const READONLY = /^(1|true|yes|on)$/i.test(env.VAULT_READONLY || "");
 const MCP_INSTRUCTIONS =
-  process.env.MCP_INSTRUCTIONS ||
+  env.MCP_INSTRUCTIONS ||
   "This is a personal Obsidian vault hosted on Forgejo. Read freely; confirm " +
-  "any write, append, delete, move or folder creation with the owner before " +
-  "acting. Journal entries are append-only: never rewrite or delete past entries.";
+    "any write, append, delete, move or folder creation with the owner before " +
+    "acting. Journal entries are append-only: never rewrite or delete past entries.";
 
-const MAX_LIST = 2000; // files returned by list_files
-const DEFAULT_SEARCH_LIMIT = 200;
-const MAX_SEARCH_LIMIT = 500;
+const MAX_OUTPUT_CHARS = 40000; // per tool result; keeps results inside client limits
 const READ_MANY_MAX = 50; // notes per read_many call
-const READ_TRUNCATE_CHARS = 100000; // per-file cap inside read_many
-const CACHE_TTL_MS = 5 * 60 * 1000; // warm-instance file-list cache
+const LIST_DEFAULT = 1000; // files per list_files call
+const SEARCH_DEFAULT = 50; // matches per search_vault call
+const SEARCH_MAX = 200;
+const SEARCH_BUDGET_MS = 20000; // time allowed for fetching uncached notes
+const HEAD_TTL_MS = 15000; // how long the branch head is trusted without asking
+const REQUEST_TIMEOUT_MS = 15000;
+const ARCHIVE_TIMEOUT_MS = 30000;
+const ARCHIVE_MAX_BYTES = 32 * 1024 * 1024; // skip the archive for bigger repos
+const ARCHIVE_MIN_MISSING = 20; // fewer uncached notes than this: fetch them singly
+const CACHE_MAX_CHARS = 32 * 1024 * 1024; // note-content cache
+const CACHE_MAX_FILE_CHARS = 1024 * 1024;
+const GET_ATTEMPTS = 3;
+const WRITE_ATTEMPTS = 3;
+
+const REPO_API = "/api/v1/repos/" + REPO;
+const CONFIG_ERROR = configError();
+// Every request to the git host must stay under this URL path.
+const API_ROOT = CONFIG_ERROR ? "" : new URL(FORGEJO_URL + REPO_API).pathname;
+
+function configError() {
+  if (!API_KEY) return "MCP_API_KEY is not set";
+  if (!TOKEN) return "FORGEJO_TOKEN is not set";
+  const repoParts = REPO.split("/");
+  if (repoParts.length !== 2 || repoParts.some((s) => !/^[\w.-]+$/.test(s) || /^\.+$/.test(s))) {
+    return 'VAULT_REPO must look like "owner/repo"';
+  }
+  try {
+    new URL(FORGEJO_URL);
+  } catch {
+    return "FORGEJO_URL is not a valid URL";
+  }
+  try {
+    new Intl.DateTimeFormat("en-CA", { timeZone: TZ });
+  } catch {
+    return "VAULT_TZ is not a valid IANA timezone: " + TZ;
+  }
+  if (!["{Y}", "{M}", "{D}"].every((k) => JOURNAL_TEMPLATE.includes(k))) {
+    return "JOURNAL_TEMPLATE must contain {Y}, {M} and {D}";
+  }
+  try {
+    cleanPath(dailyNotePath("2000", "01", "01"), "JOURNAL_TEMPLATE");
+  } catch (e) {
+    return e.message;
+  }
+  return null;
+}
 
 // --- small utilities ---------------------------------------------------------
 
-function sleep(ms) {
-  return new Promise((r) => setTimeout(r, ms));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const clamp = (value, fallback, min, max) => Math.min(max, Math.max(min, value ?? fallback));
+
+const errorText = (e) => String(e?.message || e);
+
+const isNote = (path) => path.toLowerCase().endsWith(".md");
+
+const inFolder = (path, folder) => !folder || path === folder || path.startsWith(folder + "/");
+
+const toBase64 = (text) => Buffer.from(text, "utf8").toString("base64");
+
+// Validate a vault path. This is the security boundary: "." and ".." segments
+// would be resolved by fetch() and let a tool call reach other API endpoints.
+function cleanPath(value, what = "path") {
+  if (typeof value !== "string") throw new Error(what + " must be a string");
+  const path = value.trim().replace(/^\/+|\/+$/g, "");
+  if (!path) throw new Error(what + " must not be empty");
+  if (/[\\\u0000-\u001f\u007f]/.test(path)) {
+    throw new Error(what + " must not contain backslashes or control characters");
+  }
+  if (path.split("/").some((seg) => seg === "" || seg === "." || seg === "..")) {
+    throw new Error(what + ' must not contain empty, "." or ".." segments');
+  }
+  return path;
 }
 
-function normalizePath(p) {
-  return String(p || "").trim().replace(/^\/+|\/+$/g, "");
+// Optional folder argument: absent, "" or "/" all mean the vault root.
+function cleanFolder(value) {
+  return value == null || /^[\s/]*$/.test(String(value)) ? "" : cleanPath(value);
 }
 
 function encodePath(path) {
@@ -66,28 +150,43 @@ function encodePath(path) {
 }
 
 function fmtSize(n) {
-  return n == null ? "?" : n < 1024 ? n + "B" : (n / 1024).toFixed(1) + "KiB";
+  if (typeof n !== "number") return "?";
+  if (n < 1024) return n + "B";
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + "KiB";
+  return (n / 1024 / 1024).toFixed(1) + "MiB";
 }
 
 // Run fn over items with a fixed worker pool; preserves order in the result.
 async function mapPool(items, limit, fn) {
   const out = new Array(items.length);
-  let i = 0;
+  let next = 0;
   async function worker() {
-    while (i < items.length) {
-      const idx = i++;
-      out[idx] = await fn(items[idx], idx);
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i], i);
     }
   }
-  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
   return out;
 }
 
-// --- daily-note template ------------------------------------------------------
+// Split a character budget over texts: short ones are kept whole and what
+// they leave unused goes to the longer ones.
+function shareBudget(lengths, budget) {
+  const allowance = new Array(lengths.length);
+  const order = lengths.map((len, i) => [len, i]).sort((a, b) => a[0] - b[0]);
+  let left = budget;
+  order.forEach(([len, i], k) => {
+    allowance[i] = Math.min(len, Math.floor(left / (order.length - k)));
+    left -= allowance[i];
+  });
+  return allowance;
+}
 
-// Fill the path template with a date, timezone-aware.
+// --- daily notes ---------------------------------------------------------------
+
 function dailyNotePath(y, m, d) {
-  return JOURNAL_TEMPLATE.split("{Y}").join(y).split("{M}").join(m).split("{D}").join(d);
+  return JOURNAL_TEMPLATE.replace(/\{([YMD])\}/g, (_, k) => ({ Y: y, M: m, D: d })[k]);
 }
 
 function todayDailyNotePath() {
@@ -96,753 +195,1146 @@ function todayDailyNotePath() {
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
-  })
-    .format(new Date())
-    .split("-"); // en-CA yields YYYY-MM-DD
-  return dailyNotePath(parts[0], parts[1], parts[2]);
+  }).formatToParts(new Date());
+  const get = (type) => parts.find((p) => p.type === type).value;
+  return dailyNotePath(get("year"), get("month"), get("day"));
 }
 
-// Compile the template into a regex that matches daily notes, remembering
-// which capture group is Y, M and D.
-let JOURNAL_RE = null;
-function journalRegex() {
-  if (JOURNAL_RE) return JOURNAL_RE;
-  const pieces = JOURNAL_TEMPLATE.split(/(\{[YMD]\})/);
-  let pattern = "^";
-  const order = [];
-  for (const p of pieces) {
-    if (p === "{Y}") { pattern += "(\\d{4})"; order.push("Y"); }
-    else if (p === "{M}") { pattern += "(\\d{2})"; order.push("M"); }
-    else if (p === "{D}") { pattern += "(\\d{2})"; order.push("D"); }
-    else pattern += p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  }
-  JOURNAL_RE = { re: new RegExp(pattern + "$"), order: order };
-  return JOURNAL_RE;
-}
+// The template compiled to a regex. A placeholder that occurs twice must hold
+// the same value both times (back-reference).
+const JOURNAL = (() => {
+  const group = {};
+  let count = 0;
+  const pattern = JOURNAL_TEMPLATE.split(/(\{[YMD]\})/)
+    .map((piece) => {
+      const key = /^\{([YMD])\}$/.exec(piece)?.[1];
+      if (!key) return piece.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      if (group[key]) return "(?:\\" + group[key] + ")";
+      group[key] = ++count;
+      return key === "Y" ? "(\\d{4})" : "(\\d{2})";
+    })
+    .join("");
+  return { re: new RegExp("^" + pattern + "$"), group };
+})();
 
-// If path matches the daily-note template, return "YYYY-MM-DD", else null.
+// "YYYY-MM-DD" if path is a daily note, else null.
 function dailyNoteDate(path) {
-  const { re, order } = journalRegex();
-  const m = path.match(re);
-  if (!m) return null;
-  const d = {};
-  order.forEach((k, i) => { d[k] = m[i + 1]; });
-  return d.Y + "-" + d.M + "-" + d.D;
+  const m = JOURNAL.re.exec(path);
+  return m && [m[JOURNAL.group.Y], m[JOURNAL.group.M], m[JOURNAL.group.D]].join("-");
 }
 
 // --- Forgejo REST core --------------------------------------------------------
 
-// Fetch with retries on 429/5xx/network errors (respects Retry-After).
-// Returns the raw Response. Note: a 5xx retry on a write could theoretically
-// double-apply; Forgejo create fails safely if the file exists, so the worst
-// case is a clear error message, never silent corruption.
-async function forgejoFetch(path, init) {
-  init = init || {};
-  const maxAttempts = 3;
-  let lastErr = null;
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    let res;
+// status 0 means no usable HTTP response (network failure, timeout, bad body).
+class ForgejoError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function failureText(res) {
+  const text = await res.text().catch(() => "");
+  let message;
+  try {
+    message = JSON.parse(text).message;
+  } catch {
+    /* not JSON */
+  }
+  return String(message || text || res.statusText).slice(0, 300);
+}
+
+// One request to the git host. GETs are retried on network errors, 429 and
+// 5xx. Writes are retried only on 429 (the host refused, nothing happened):
+// after any other failure the write may have landed, so the caller must look
+// before sending it again.
+async function forgejo(path, { method = "GET", body, timeoutMs = REQUEST_TIMEOUT_MS, attempts } = {}) {
+  const url = new URL(FORGEJO_URL + path);
+  if (url.pathname !== API_ROOT && !url.pathname.startsWith(API_ROOT + "/")) {
+    throw new Error("Refusing a request outside the vault repository");
+  }
+  const safe = method === "GET";
+  const maxAttempts = attempts || GET_ATTEMPTS;
+  const headers = { Authorization: "token " + TOKEN };
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+
+  for (let attempt = 1; ; attempt++) {
+    let res = null;
+    let failure = "";
     try {
-      res = await fetch(FORGEJO_URL + path, {
-        ...init,
-        headers: {
-          Authorization: "token " + TOKEN,
-          ...(init.headers || {}),
-        },
+      res = await fetch(url, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(timeoutMs),
       });
+      if (res.ok) return res;
     } catch (e) {
-      lastErr = new Error("Network error: " + String(e && e.message ? e.message : e));
-      if (attempt < maxAttempts) {
-        await sleep(400 * attempt);
-        continue;
-      }
-      throw lastErr;
+      failure = e?.name === "TimeoutError" ? "timed out" : String(e?.cause?.code || errorText(e));
     }
-    if (res.ok) return res;
-    if ((res.status === 429 || res.status >= 500) && attempt < maxAttempts) {
-      const ra = parseInt(res.headers.get("retry-after") || "0", 10);
-      await sleep(ra > 0 && ra < 10 ? ra * 1000 : 400 * attempt);
+    const status = res ? res.status : 0;
+    const transient = status === 429 || (safe && (status === 0 || status >= 500));
+    if (transient && attempt < maxAttempts) {
+      const retryAfterMs = Math.min((Number(res?.headers.get("retry-after")) || 0) * 1000, 5000);
+      await res?.body?.cancel().catch(() => {});
+      await sleep(retryAfterMs || 250 * 2 ** (attempt - 1) + Math.random() * 150);
       continue;
     }
-    const text = await res.text();
-    throw new Error("Forgejo " + res.status + " on " + path + ": " + text.slice(0, 300));
+    if (!res) throw new ForgejoError(0, "Git host unreachable (" + failure + ")");
+    throw new ForgejoError(status, "Git host returned " + status + ": " + (await failureText(res)));
   }
-  throw lastErr || new Error("unreachable");
 }
 
-async function forgejoJson(path, init) {
-  const res = await forgejoFetch(path, {
-    ...init,
-    headers: { "Content-Type": "application/json", ...((init && init.headers) || {}) },
+async function api(path, options) {
+  const res = await forgejo(path, options);
+  if (res.status === 204) return null;
+  try {
+    return await res.json();
+  } catch {
+    throw new ForgejoError(0, "Git host sent an unreadable response");
+  }
+}
+
+// Branch: env override, else the repository default. The lookup is shared by
+// concurrent callers and a failure is never cached.
+let branchPromise = null;
+function branch() {
+  if (env.VAULT_BRANCH) return Promise.resolve(env.VAULT_BRANCH);
+  branchPromise ||= api(REPO_API)
+    .then((repo) => repo.default_branch || "main")
+    .catch((e) => {
+      branchPromise = null;
+      throw e;
+    });
+  return branchPromise;
+}
+
+// --- vault snapshot (file list at one commit) ----------------------------------
+// The file list is cached per head commit. Asking the host for the branch head
+// is one cheap request, so the list is never more than HEAD_TTL_MS behind a
+// push from another device, and the full tree is only re-read when the head
+// moved.
+
+let snap = null; // { head, files: Map(path -> { size, sha }), totalSize, checkedAt }
+let snapPromise = null;
+let writeCount = 0;
+
+function snapshot() {
+  if (snap && Date.now() - snap.checkedAt < HEAD_TTL_MS) return Promise.resolve(snap);
+  snapPromise ||= refreshSnapshot().finally(() => {
+    snapPromise = null;
   });
-  return res.status === 204 ? null : res.json();
+  return snapPromise;
 }
 
-// Raw file read: plain text, no base64, no contents-API size ceiling.
-async function forgejoRaw(path) {
-  const res = await forgejoFetch(path);
-  return res.text();
-}
-
-// Branch resolution: env override first, then repo default_branch, cached
-// per warm instance.
-let BRANCH_RESOLVED = null;
-async function branch() {
-  if (BRANCH_RESOLVED) return BRANCH_RESOLVED;
-  if (process.env.VAULT_BRANCH) {
-    BRANCH_RESOLVED = process.env.VAULT_BRANCH;
-    return BRANCH_RESOLVED;
+async function refreshSnapshot() {
+  const writesBefore = writeCount;
+  const info = await api(REPO_API + "/branches/" + encodePath(await branch()));
+  const head = info?.commit?.id;
+  if (!head) throw new Error("Could not resolve the head commit of the vault branch");
+  if (!snap || snap.head !== head) {
+    const entries = [...(await listFiles(head))].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    const totalSize = entries.reduce((sum, [, f]) => sum + (f.size || 0), 0);
+    snap = { head, files: new Map(entries), totalSize, checkedAt: -Infinity };
   }
+  // A write that happened meanwhile moved the head again: do not trust this.
+  snap.checkedAt = writesBefore === writeCount ? Date.now() : -Infinity;
+  return snap;
+}
+
+// Called after every write attempt: the head has (probably) moved.
+function markWritten() {
+  writeCount++;
+  if (snap) snap.checkedAt = -Infinity;
+}
+
+async function listFiles(head) {
   try {
-    const repo = await forgejoJson("/api/v1/repos/" + REPO);
-    BRANCH_RESOLVED = repo.default_branch || "main";
-  } catch (e) {
-    BRANCH_RESOLVED = "main";
+    return await listViaTree(head);
+  } catch {
+    return listViaWalk(head);
   }
-  return BRANCH_RESOLVED;
 }
 
-// --- file listing (cached, paginated, complete) --------------------------------
-
-let FILE_CACHE = null;
-let FILE_CACHE_TS = 0;
-
-async function getAllFiles(force) {
-  if (!force && FILE_CACHE && Date.now() - FILE_CACHE_TS < CACHE_TTL_MS) {
-    return FILE_CACHE;
-  }
-  const files = await listAllFilesUncached();
-  FILE_CACHE = files;
-  FILE_CACHE_TS = Date.now();
-  return files;
-}
-
-function invalidateCache() {
-  FILE_CACHE = null;
-  FILE_CACHE_TS = 0;
-}
-
-async function listAllFilesUncached() {
-  const B = await branch();
-
-  // Fast path: paginated recursive git tree (Gitea PR #5838). Large repos
-  // truncate a single request; pagination gets the complete tree in a few
-  // calls.
-  const byPath = new Map();
-  let truncatedSeen = false;
-  let completed = false;
-  try {
-    const base =
-      "/api/v1/repos/" + REPO + "/git/trees/" + encodeURIComponent(B) +
-      "?recursive=true&per_page=1000";
-    for (let page = 1; page <= 25; page++) {
-      const t = await forgejoJson(base + "&page=" + page);
-      const blobs = (t.tree || []).filter((e) => e.type === "blob");
-      let added = 0;
-      for (const e of blobs) {
-        if (!byPath.has(e.path)) {
-          byPath.set(e.path, { path: e.path, size: e.size });
-          added++;
-        }
-      }
-      truncatedSeen = !!t.truncated;
-      if (!truncatedSeen) {
-        completed = true;
-        break;
-      }
-      if (added === 0) break; // pagination not advancing -> fall back to walk
+// Fast path: paginated recursive git tree, the whole vault in a few requests.
+async function listViaTree(head) {
+  const files = new Map();
+  for (let page = 1; page <= 200; page++) {
+    const t = await api(
+      REPO_API + "/git/trees/" + head + "?recursive=true&per_page=1000&page=" + page
+    );
+    const before = files.size;
+    for (const e of t.tree || []) {
+      if (e.type === "blob") files.set(e.path, { size: e.size, sha: e.sha });
     }
-  } catch (e) {
-    /* fall back to the directory walk */
+    if (!t.truncated) return files;
+    if (files.size === before) break; // host ignores paging
   }
+  throw new Error("Tree listing is incomplete");
+}
 
-  if (completed && byPath.size > 0) {
-    return Array.from(byPath.values());
-  }
-
-  // Fallback: parallel recursive directory walk via the contents API.
-  // Correct on any repo; costs ~1 request per folder at concurrency 8.
-  const files = [];
-  const queue = [""];
-  async function worker() {
-    while (queue.length) {
-      const dir = queue.shift();
-      const entries = await forgejoJson(
-        "/api/v1/repos/" + REPO +
-          "/contents/" + (dir ? encodePath(dir) + "/" : "") +
-          "?ref=" + encodeURIComponent(B)
-      );
-      if (!Array.isArray(entries)) continue;
-      for (const e of entries) {
-        const p = dir ? dir + "/" + e.name : e.name;
-        if (e.type === "dir") queue.push(p);
-        else if (e.type === "file") files.push({ path: p, size: e.size });
+// Fallback: walk folders through the contents API, one level at a time.
+async function listViaWalk(head) {
+  const files = new Map();
+  let level = [""];
+  while (level.length) {
+    const listings = await mapPool(level, 8, (dir) =>
+      api(REPO_API + "/contents" + (dir ? "/" + encodePath(dir) : "") + "?ref=" + head)
+    );
+    level = [];
+    for (const entries of listings) {
+      for (const e of Array.isArray(entries) ? entries : []) {
+        if (e.type === "dir") level.push(e.path);
+        else if (e.type === "file") files.set(e.path, { size: e.size, sha: e.sha });
       }
     }
   }
-  await Promise.all(Array.from({ length: 8 }, worker));
   return files;
 }
 
-// --- file operations -----------------------------------------------------------
+// --- note content ---------------------------------------------------------------
+// Content is cached by git blob sha. A blob never changes, so the cache cannot
+// go stale; it only has to be bounded.
 
-// Read text content (raw endpoint). Use this for reads.
-async function readRawFile(path) {
-  const B = await branch();
-  return forgejoRaw(
-    "/api/v1/repos/" + REPO + "/raw/" + encodePath(path) + "?ref=" + encodeURIComponent(B)
-  );
-}
+const contentCache = new Map(); // blob sha -> text
+let contentChars = 0;
 
-// Read content + sha (contents API). Use this only when the sha is needed.
-async function getFileWithSha(path) {
-  const B = await branch();
-  const data = await forgejoJson(
-    "/api/v1/repos/" + REPO + "/contents/" + encodePath(path) + "?ref=" + encodeURIComponent(B)
-  );
-  if (Array.isArray(data)) {
-    throw new Error(path + " is a folder, not a file");
+function cachePut(sha, text) {
+  if (!sha || contentCache.has(sha) || text.length > CACHE_MAX_FILE_CHARS) return;
+  contentCache.set(sha, text);
+  contentChars += text.length;
+  for (const [oldSha, oldText] of contentCache) {
+    if (contentChars <= CACHE_MAX_CHARS) break;
+    contentCache.delete(oldSha);
+    contentChars -= oldText.length;
   }
-  if (data.encoding !== "base64") throw new Error("Unexpected encoding: " + data.encoding);
-  return { content: Buffer.from(data.content, "base64").toString("utf8"), sha: data.sha };
 }
 
-// Create a NEW file (POST). Fails if the file already exists.
-async function createContents(path, content, message) {
-  const B = await branch();
-  const result = await forgejoJson("/api/v1/repos/" + REPO + "/contents/" + encodePath(path), {
-    method: "POST",
-    body: JSON.stringify({
-      message: message,
-      branch: B,
-      content: Buffer.from(content, "utf8").toString("base64"),
-    }),
-  });
-  invalidateCache();
-  return (result?.commit?.sha || result?.content?.commit?.sha || "?").slice(0, 7);
+async function rawText(path, ref) {
+  try {
+    const res = await forgejo(
+      REPO_API + "/raw/" + encodePath(path) + "?ref=" + encodeURIComponent(ref)
+    );
+    return await res.text();
+  } catch (e) {
+    if (e.status === 404) throw new Error("Note not found: " + path);
+    if (e instanceof ForgejoError) throw e;
+    throw new ForgejoError(0, "Git host unreachable (" + errorText(e) + ")");
+  }
 }
 
-// Update an EXISTING file (PUT + sha required by Forgejo).
-async function updateContents(path, content, sha, message) {
-  const B = await branch();
-  const result = await forgejoJson("/api/v1/repos/" + REPO + "/contents/" + encodePath(path), {
-    method: "PUT",
-    body: JSON.stringify({
-      message: message,
-      branch: B,
-      content: Buffer.from(content, "utf8").toString("base64"),
-      sha: sha,
-    }),
-  });
-  invalidateCache();
-  return (result?.commit?.sha || result?.content?.commit?.sha || "?").slice(0, 7);
+// Latest version of a note, straight from the branch.
+async function readLatest(path) {
+  return rawText(path, await branch());
 }
 
-// Delete a file (DELETE + sha required by Forgejo).
-async function deleteContents(path, sha, message) {
-  const B = await branch();
-  const result = await forgejoJson("/api/v1/repos/" + REPO + "/contents/" + encodePath(path), {
-    method: "DELETE",
-    body: JSON.stringify({ message: message, branch: B, sha: sha }),
-  });
-  invalidateCache();
-  return (result?.commit?.sha || "?").slice(0, 7);
+// A file as it is in the snapshot `s`; served from the cache when possible.
+async function readAt(s, path, file) {
+  const cached = contentCache.get(file.sha);
+  if (cached !== undefined) return cached;
+  const text = await rawText(path, s.head);
+  cachePut(file.sha, text);
+  return text;
+}
+
+const isBinary = (text) => text.slice(0, 8192).includes("\u0000");
+
+// Read a tar archive held in memory; calls onFile(name, data) per regular file.
+// Handles the pax extended headers that git uses for long or non-ASCII paths.
+function readTar(tar, onFile) {
+  const field = (start, length) => {
+    const raw = tar.subarray(start, start + length);
+    const end = raw.indexOf(0);
+    return raw.toString("utf8", 0, end < 0 ? length : end);
+  };
+  let longName = null;
+  for (let at = 0; at + 512 <= tar.length; ) {
+    if (tar[at] === 0) break; // end-of-archive marker
+    const size = parseInt(field(at + 124, 12).trim() || "0", 8);
+    const type = String.fromCharCode(tar[at + 156] || 48);
+    const data = tar.subarray(at + 512, at + 512 + size);
+    const prefix = field(at + 345, 155);
+    const shortName = (prefix ? prefix + "/" : "") + field(at, 100);
+    at += 512 + Math.ceil(size / 512) * 512;
+    if (type === "x") {
+      longName = paxPath(data) ?? longName;
+    } else if (type === "L") {
+      longName = data.toString("utf8").replace(/\0+$/, "");
+    } else if (type !== "g") {
+      if (type === "0") onFile(longName ?? shortName, data);
+      longName = null;
+    }
+  }
+}
+
+// The "path" record of a pax header ("<length> <key>=<value>\n" records).
+function paxPath(data) {
+  for (let at = 0; at < data.length; ) {
+    const space = data.indexOf(32, at);
+    const length = space < 0 ? NaN : parseInt(data.toString("latin1", at, space), 10);
+    if (!(length > 0)) return null;
+    const record = data.toString("utf8", space + 1, at + length - 1);
+    if (record.startsWith("path=")) return record.slice(5);
+    at += length;
+  }
+  return null;
+}
+
+// Fill the content cache with every note in one request (repository archive),
+// instead of one request per note. Best effort: on any failure the caller's
+// per-note reads still do the job.
+let archiveTriedFor = null;
+async function warmFromArchive(s, notes) {
+  if (archiveTriedFor === s.head || s.totalSize > ARCHIVE_MAX_BYTES) return;
+  const missing = notes.filter(([, f]) => !contentCache.has(f.sha)).length;
+  if (missing < ARCHIVE_MIN_MISSING) return;
+  archiveTriedFor = s.head;
+  try {
+    const res = await forgejo(REPO_API + "/archive/" + s.head + ".tar.gz", {
+      timeoutMs: ARCHIVE_TIMEOUT_MS,
+      attempts: 1,
+    });
+    const tar = gunzipSync(Buffer.from(await res.arrayBuffer()), {
+      maxOutputLength: ARCHIVE_MAX_BYTES * 2 + s.files.size * 2048,
+    });
+    readTar(tar, (name, data) => {
+      // git archive puts everything under one top-level folder.
+      const path = s.files.has(name) ? name : name.slice(name.indexOf("/") + 1);
+      const file = s.files.get(path);
+      if (file && isNote(path)) cachePut(file.sha, data.toString("utf8"));
+    });
+  } catch {
+    /* archive disabled, too slow or malformed */
+  }
+}
+
+// --- writes ----------------------------------------------------------------------
+
+const contentsUrl = (path) => REPO_API + "/contents/" + encodePath(path);
+
+// A write that may or may not have been applied.
+const isAmbiguous = (e) => e instanceof ForgejoError && (e.status === 0 || e.status >= 500);
+
+// The file changed (or appeared, or vanished) since we looked at it.
+const isConflict = (e) =>
+  e instanceof ForgejoError &&
+  (e.status === 409 || e.status === 404 || (e.status === 422 && /sha|exist/i.test(e.message)));
+
+// Current state of a file on the branch: { sha, base64 }, or null if there is
+// no such file. base64 is null when the host withholds the content (too large).
+// Only a 404 means "missing"; any other failure is an error.
+async function fileState(path) {
+  let data;
+  try {
+    data = await api(contentsUrl(path) + "?ref=" + encodeURIComponent(await branch()));
+  } catch (e) {
+    if (e.status === 404) return null;
+    throw e;
+  }
+  if (Array.isArray(data)) throw new Error(path + " is a folder, not a note");
+  if (data.type !== "file") throw new Error(path + " is a " + data.type + ", not a regular file");
+  const hasContent = typeof data.content === "string" && data.encoding === "base64";
+  return { sha: data.sha, base64: hasContent ? data.content.replace(/\s+/g, "") : null };
+}
+
+// Text of a file from fileState(); refuses anything that is not UTF-8 text so
+// that a read-modify-write can never corrupt a binary file.
+function stateText(state, path) {
+  if (state.base64 === null) throw new Error(path + " is too large to edit through the API");
+  const bytes = Buffer.from(state.base64, "base64");
+  const text = bytes.toString("utf8");
+  if (!Buffer.from(text, "utf8").equals(bytes)) throw new Error(path + " is not UTF-8 text");
+  return text;
+}
+
+// One commit touching one file. Returns the short commit sha ("" if unknown).
+async function commitFile(method, path, message, fields) {
+  try {
+    const out = await api(contentsUrl(path), {
+      method,
+      body: { branch: await branch(), message, ...fields },
+    });
+    return String(out?.commit?.sha || "").slice(0, 7);
+  } finally {
+    markWritten();
+  }
+}
+
+const commitNote = (commit) => (commit ? " (commit " + commit + ")" : "");
+
+// Create or update a note safely. compute(state) receives the current
+// fileState (null if the note does not exist) and returns the new full text.
+//  - The file changed under us  -> read again and recompute.
+//  - The outcome is unknown     -> read again; if our content is there the
+//    write did land, so report success instead of applying it twice.
+async function putNote(path, message, compute) {
+  let sent; // base64 of a write whose outcome is unknown
+  let lastError;
+  for (let attempt = 1; ; attempt++) {
+    const state = await fileState(path);
+    if (sent !== undefined && state?.base64 === sent) {
+      return { status: "written", commit: "", text: Buffer.from(sent, "base64").toString("utf8") };
+    }
+    if (attempt > WRITE_ATTEMPTS) throw lastError;
+    const text = compute(state);
+    const base64 = toBase64(text);
+    if (state?.base64 === base64) return { status: "unchanged", commit: "", text };
+    try {
+      const commit = state
+        ? await commitFile("PUT", path, message, { content: base64, sha: state.sha })
+        : await commitFile("POST", path, message, { content: base64 });
+      return { status: state ? "updated" : "created", commit, text };
+    } catch (e) {
+      lastError = e;
+      if (isAmbiguous(e)) sent = base64;
+      else if (!isConflict(e)) throw e;
+    }
+  }
 }
 
 // --- tool implementations -------------------------------------------------------
 
-async function listFiles(prefix) {
-  const p = normalizePath(prefix);
-  const files = await getAllFiles();
-  const entries = files
-    .filter((f) => !p || f.path.startsWith(p + "/") || f.path === p)
-    .map((f) => f.path + " (" + fmtSize(f.size) + ")");
-  return entries.length
-    ? entries.slice(0, MAX_LIST).join("\n")
-    : "(no files under " + (p || "repo root") + ")";
+async function listFilesTool({ path, offset, limit }) {
+  const folder = cleanFolder(path);
+  const s = await snapshot();
+  const all = [...s.files].filter(([p]) => inFolder(p, folder));
+  if (!all.length) return "(no files under " + (folder || "the vault root") + ")";
+  const from = clamp(offset, 0, 0, Infinity);
+  if (from >= all.length) throw new Error("offset " + from + " is past the end (" + all.length + " files)");
+  const max = clamp(limit, LIST_DEFAULT, 1, 5000);
+  const lines = [];
+  let chars = 0;
+  for (let i = from; i < all.length && lines.length < max; i++) {
+    const line = all[i][0] + " (" + fmtSize(all[i][1].size) + ")";
+    if (lines.length && chars + line.length > MAX_OUTPUT_CHARS - 200) break;
+    lines.push(line);
+    chars += line.length + 1;
+  }
+  const to = from + lines.length;
+  if (from === 0 && to === all.length) return lines.join("\n");
+  return (
+    lines.join("\n") +
+    "\n\n[Files " + (from + 1) + "-" + to + " of " + all.length + "." +
+    (to < all.length ? " Continue with offset=" + to + "." : "") + "]"
+  );
 }
 
-async function readNote(path) {
-  return readRawFile(normalizePath(path));
+async function readNote({ path, start_line, max_lines }) {
+  const p = cleanPath(path);
+  const text = await readLatest(p);
+  if (isBinary(text)) return "[" + p + " is a binary file; not shown]";
+  if (!text) return "(empty note)";
+  if (start_line == null && max_lines == null && text.length <= MAX_OUTPUT_CHARS) return text;
+
+  const lines = text.split("\n");
+  const start = clamp(start_line, 1, 1, Infinity);
+  if (start > lines.length) {
+    throw new Error("start_line " + start + " is past the end (" + lines.length + " lines)");
+  }
+  const maxLines = clamp(max_lines, Infinity, 1, Infinity);
+  let end = start - 1; // exclusive, 0-based
+  let chars = 0;
+  while (end < lines.length && end - start + 1 < maxLines) {
+    const add = lines[end].length + 1;
+    if (end > start - 1 && chars + add > MAX_OUTPUT_CHARS) break;
+    chars += add;
+    end++;
+  }
+  let body = lines.slice(start - 1, end).join("\n");
+  let cut = "";
+  if (body.length > MAX_OUTPUT_CHARS) {
+    cut = " Line " + start + " is " + body.length + " characters long and was cut.";
+    body = body.slice(0, MAX_OUTPUT_CHARS);
+  }
+  if (start === 1 && end === lines.length && !cut) return body;
+  return (
+    body +
+    "\n\n[Lines " + start + "-" + end + " of " + lines.length + "." + cut +
+    (end < lines.length ? " Continue with start_line=" + (end + 1) + "." : "") + "]"
+  );
 }
 
-// Batch read: up to READ_MANY_MAX notes in one call, fetched in parallel.
-// Individual files are capped at READ_TRUNCATE_CHARS to keep the result sane.
-async function readMany(paths) {
-  const list = (paths || []).map(normalizePath).filter(Boolean).slice(0, READ_MANY_MAX);
-  if (!list.length) throw new Error("No paths given");
-  const results = await mapPool(list, 10, async (p) => {
+// Batch read. Notes come from the snapshot (and its content cache); a path the
+// snapshot does not know yet is read straight from the branch.
+async function readMany({ paths }) {
+  if (!paths.length) throw new Error("paths must not be empty");
+  if (paths.length > READ_MANY_MAX) {
+    throw new Error("At most " + READ_MANY_MAX + " paths per call (got " + paths.length + ")");
+  }
+  const s = await snapshot();
+  const results = await mapPool(paths, 10, async (raw) => {
     try {
-      const content = await readRawFile(p);
-      const clipped =
-        content.length > READ_TRUNCATE_CHARS
-          ? content.slice(0, READ_TRUNCATE_CHARS) + "\n... (truncated at " + READ_TRUNCATE_CHARS + " chars)"
-          : content;
-      return { path: p, content: clipped };
+      const p = cleanPath(raw);
+      const file = s.files.get(p);
+      const text = file ? await readAt(s, p, file) : await readLatest(p);
+      return { path: p, text: isBinary(text) ? "[binary file; not shown]" : text };
     } catch (e) {
-      return { path: p, error: String(e && e.message ? e.message : e) };
+      return { path: String(raw), text: "ERROR: " + errorText(e) };
     }
   });
+  const budget = MAX_OUTPUT_CHARS - results.length * 160;
+  const allowance = shareBudget(results.map((r) => r.text.length), budget);
   return results
-    .map((r) =>
-      r.error
-        ? "=== " + r.path + " ===\nERROR: " + r.error
-        : "=== " + r.path + " ===\n" + r.content
-    )
+    .map((r, i) => {
+      const whole = r.text.length <= allowance[i];
+      return (
+        "=== " + r.path + " ===\n" +
+        (whole
+          ? r.text
+          : r.text.slice(0, allowance[i]) +
+            "\n[cut: " + allowance[i] + " of " + r.text.length +
+            " characters shown; read the rest with read_note and start_line]")
+      );
+    })
     .join("\n\n");
 }
 
-async function writeNote(path, content, message) {
-  path = normalizePath(path);
-  let sha;
-  try {
-    sha = (await getFileWithSha(path)).sha; // exists -> update
-  } catch (e) {
-    /* does not exist -> create */
-  }
-  const msg = message || "vault: update " + path;
-  const sha7 = sha
-    ? await updateContents(path, content, sha, msg)
-    : await createContents(path, content, msg);
-  return "Committed " + path + " (commit " + sha7 + ").";
+async function writeNote({ path, content, message }) {
+  const p = cleanPath(path);
+  const r = await putNote(p, message || "vault: update " + p, () => content);
+  if (r.status === "unchanged") return p + " already has exactly this content; nothing to commit.";
+  const verb = r.status === "created" ? "Created " : r.status === "updated" ? "Updated " : "Wrote ";
+  return verb + p + commitNote(r.commit) + ".";
 }
 
-async function appendNote(path, content, message) {
-  path = normalizePath(path);
-  let existing = "";
-  let sha;
-  try {
-    const f = await getFileWithSha(path); // read-modify-write; sha makes it safe
-    existing = f.content;
-    sha = f.sha;
-  } catch (e) {
-    /* note does not exist -> create it */
-  }
-  const newContent =
-    existing + (existing && !existing.endsWith("\n") ? "\n" : "") + content;
-  const msg = message || "vault: append to " + path;
-  const sha7 = sha
-    ? await updateContents(path, newContent, sha, msg)
-    : await createContents(path, newContent, msg);
-  return (
-    "Appended to " + path + " (commit " + sha7 + "). Note is now " + newContent.length + " characters."
-  );
-}
-
-async function journalAppend(content, message) {
-  const p = todayDailyNotePath();
-  // appendNote creates the daily note if it does not exist yet.
-  const result = await appendNote(p, content, message || "vault: journal entry");
-  return result + "\n(path: " + p + ")";
-}
-
-async function deleteNote(path, message) {
-  path = normalizePath(path);
-  const sha = (await getFileWithSha(path)).sha;
-  const sha7 = await deleteContents(path, sha, message || "vault: delete " + path);
-  return "Deleted " + path + " (commit " + sha7 + ").";
-}
-
-// Forgejo's API has no atomic rename: move = create at new path + delete old.
-// This produces TWO commits. Fails if the new path already exists.
-async function moveNote(oldPath, newPath, message) {
-  oldPath = normalizePath(oldPath);
-  newPath = normalizePath(newPath);
-  const f = await getFileWithSha(oldPath);
-  const msg = message || "vault: move " + oldPath + " -> " + newPath;
-  const sha7 = await createContents(newPath, f.content, msg);
-  await deleteContents(oldPath, f.sha, msg);
-  return (
-    "Moved " + oldPath + " to " + newPath +
-    " (two commits, latest " + sha7 + "). Folders are created implicitly."
-  );
-}
-
-// Git has no empty folders; create a _folder.md placeholder inside the folder.
-async function createFolder(path, title) {
-  const p = normalizePath(path);
-  if (!p) throw new Error("Folder path required");
-  const folderFile = p + "/_folder.md";
-  const body = title ? "# " + title + "\n" : "";
-  const sha7 = await createContents(folderFile, body, "vault: create folder " + p);
-  return "Created folder " + p + " via " + folderFile + " (commit " + sha7 + ").";
-}
-
-async function searchVault(query, limit) {
-  const q = query.toLowerCase();
-  const cap = Math.max(1, Math.min(Number(limit) || DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT));
-  const files = (await getAllFiles()).filter((f) => f.path.endsWith(".md"));
-  const targets = files.slice(0, cap);
-  const results = await mapPool(targets, 10, async (f) => {
-    try {
-      return { path: f.path, content: await readRawFile(f.path) };
-    } catch (e) {
-      return { path: f.path, content: "" };
-    }
+async function appendNote({ path, content, message }) {
+  const p = cleanPath(path);
+  if (!content) throw new Error("content must not be empty");
+  const r = await putNote(p, message || "vault: append to " + p, (state) => {
+    const existing = state ? stateText(state, p) : "";
+    return existing + (existing && !existing.endsWith("\n") ? "\n" : "") + content;
   });
-  const hits = [];
-  for (const r of results) {
-    r.content.split("\n").forEach((line, i) => {
-      if (line.toLowerCase().includes(q)) {
-        hits.push(r.path + ":" + (i + 1) + ": " + line.trim().slice(0, 120));
-      }
+  return (
+    (r.status === "created" ? "Created " + p + " with the entry" : "Appended to " + p) +
+    commitNote(r.commit) + ". Note is now " + r.text.length + " characters."
+  );
+}
+
+async function journalAppend({ content, message }) {
+  const path = todayDailyNotePath();
+  return (
+    (await appendNote({ path, content, message: message || "vault: journal entry" })) +
+    "\n(path: " + path + ")"
+  );
+}
+
+async function deleteNote({ path, message }) {
+  const p = cleanPath(path);
+  let unsure = false;
+  let lastError;
+  for (let attempt = 1; ; attempt++) {
+    const state = await fileState(p);
+    if (!state) {
+      if (unsure) return "Deleted " + p + ".";
+      throw new Error("Note not found: " + p);
+    }
+    if (attempt > WRITE_ATTEMPTS) throw lastError;
+    try {
+      const commit = await commitFile("DELETE", p, message || "vault: delete " + p, { sha: state.sha });
+      return "Deleted " + p + commitNote(commit) + ".";
+    } catch (e) {
+      lastError = e;
+      if (isAmbiguous(e)) unsure = true;
+      else if (!isConflict(e)) throw e;
+    }
+  }
+}
+
+// Move/rename in ONE commit: PUT on the new path with from_path. The content
+// travels as the original base64, so binary files survive untouched.
+async function moveNote({ old_path, new_path, message }) {
+  const from = cleanPath(old_path, "old_path");
+  const to = cleanPath(new_path, "new_path");
+  if (from === to) throw new Error("old_path and new_path are the same");
+  const source = await fileState(from);
+  if (!source) throw new Error("Note not found: " + from);
+  if (source.base64 === null) throw new Error(from + " is too large to move through the API");
+  if (await fileState(to)) throw new Error("Target already exists: " + to);
+  const msg = message || "vault: move " + from + " -> " + to;
+  const moved = async () => {
+    const [src, dst] = await Promise.all([fileState(from), fileState(to)]);
+    return !src && dst?.base64 === source.base64;
+  };
+  let commit;
+  try {
+    commit = await commitFile("PUT", to, msg, {
+      from_path: from,
+      sha: source.sha,
+      content: source.base64,
     });
-    if (hits.length > 50) break;
+  } catch (e) {
+    if (isAmbiguous(e) && (await moved())) {
+      commit = "";
+    } else if (e.status === 404) {
+      // Host without from_path support: copy, then delete (two commits).
+      await commitFile("POST", to, msg, { content: source.base64 });
+      commit = await commitFile("DELETE", from, msg, { sha: source.sha });
+    } else {
+      throw e;
+    }
   }
-  let trailer = "";
-  if (files.length > cap) {
-    trailer = "\n(searched first " + cap + " of " + files.length + " files; raise 'limit' for more)";
-  }
-  return (hits.length ? hits.join("\n") : 'No matches for "' + query + '".') + trailer;
+  return "Moved " + from + " to " + to + commitNote(commit) + ".";
 }
 
-// Commit history of one note: sha, date, first line of the message.
-async function getNoteHistory(path, limit) {
-  path = normalizePath(path);
-  const cap = Math.max(1, Math.min(Number(limit) || 20, 100));
-  const B = await branch();
-  const data = await forgejoJson(
-    "/api/v1/repos/" + REPO + "/commits?path=" + encodePath(path) +
-      "&limit=" + cap + "&sha=" + encodeURIComponent(B)
-  );
-  const lines = (Array.isArray(data) ? data : []).map((c) =>
-    (c.sha || "?").slice(0, 7) + "  " +
-    ((c.commit && c.commit.author && c.commit.author.date) || "?") + "  " +
-    String((c.commit && c.commit.message) || "").split("\n")[0]
-  );
-  return lines.length ? lines.join("\n") : "No commits found for " + path + ".";
+// Git has no empty folders; a _folder.md placeholder makes the folder exist.
+async function createFolder({ path, title }) {
+  const p = cleanPath(path);
+  const placeholder = p + "/_folder.md";
+  const r = await putNote(placeholder, "vault: create folder " + p, (state) => {
+    if (state) throw new Error("Folder already exists: " + placeholder + " is present");
+    return title ? "# " + title + "\n" : "";
+  });
+  return "Created folder " + p + " via " + placeholder + commitNote(r.commit) + ".";
 }
 
-// Vault overview: totals, daily notes per year, top-level folders.
+// One line of context around a match, at most ~200 characters.
+function snippet(line, at, length) {
+  const text = line.trim();
+  if (text.length <= 200) return text;
+  const shift = line.length - line.trimStart().length;
+  const start = Math.max(0, at - shift - 80);
+  const end = Math.min(text.length, at - shift + length + 80);
+  return (start > 0 ? "..." : "") + text.slice(start, end) + (end < text.length ? "..." : "");
+}
+
+function matchLines(path, text, q) {
+  if (!text.toLowerCase().includes(q)) return [];
+  const hits = [];
+  text.split("\n").forEach((line, i) => {
+    const at = line.toLowerCase().indexOf(q);
+    if (at >= 0) hits.push(path + ":" + (i + 1) + ": " + snippet(line, at, q.length));
+  });
+  return hits;
+}
+
+// Case-insensitive search over every markdown note (and every file name).
+async function searchVault({ query, path, limit }) {
+  const q = query.trim().toLowerCase();
+  if (!q) throw new Error("query must not be empty");
+  const max = clamp(limit, SEARCH_DEFAULT, 1, SEARCH_MAX);
+  const folder = cleanFolder(path);
+  const s = await snapshot();
+  const scoped = [...s.files].filter(([p]) => inFolder(p, folder));
+  const notes = scoped.filter(([p]) => isNote(p));
+
+  await warmFromArchive(s, notes);
+  const deadline = Date.now() + SEARCH_BUDGET_MS;
+  let failed = 0;
+  let skipped = 0;
+  const perNote = await mapPool(notes, 12, async ([p, file]) => {
+    let text = contentCache.get(file.sha);
+    if (text === undefined) {
+      if (Date.now() > deadline) {
+        skipped++;
+        return [];
+      }
+      try {
+        text = await readAt(s, p, file);
+      } catch {
+        failed++;
+        return [];
+      }
+    }
+    return matchLines(p, text, q);
+  });
+
+  const nameHits = scoped
+    .filter(([p]) => p.toLowerCase().includes(q))
+    .map(([p]) => p + " (file name match)");
+  const hits = nameHits.concat(perNote.flat());
+  const out = [
+    hits.length
+      ? hits.slice(0, max).join("\n")
+      : 'No matches for "' + query.trim() + '" in ' + notes.length + " notes" +
+        (folder ? " under " + folder : "") + ".",
+  ];
+  if (hits.length > max) {
+    out.push(
+      "[" + (hits.length - max) + " more matches not shown; raise limit (max " +
+        SEARCH_MAX + ") or narrow the search with path]"
+    );
+  }
+  if (failed) out.push("[" + failed + " notes could not be read and were not searched]");
+  if (skipped) {
+    out.push(
+      "[Time budget reached: " + skipped +
+        " notes not searched yet. Run the same search again to cover them.]"
+    );
+  }
+  return out.join("\n\n");
+}
+
+async function getNoteHistory({ path, limit }) {
+  const p = cleanPath(path);
+  let commits;
+  try {
+    commits = await api(
+      REPO_API + "/commits?sha=" + encodeURIComponent(await branch()) +
+        "&path=" + encodeURIComponent(p) +
+        "&limit=" + clamp(limit, 20, 1, 100) +
+        "&stat=false&verification=false&files=false"
+    );
+  } catch (e) {
+    if (e.status !== 404) throw e;
+  }
+  const lines = (Array.isArray(commits) ? commits : []).map(
+    (c) =>
+      String(c.sha || "?").slice(0, 7) + "  " +
+      (c.commit?.author?.date || "?") + "  " +
+      String(c.commit?.message || "").split("\n")[0]
+  );
+  return lines.length ? lines.join("\n") : "No commits found for " + p + ".";
+}
+
 async function vaultStats() {
-  const files = await getAllFiles();
-  const md = files.filter((f) => f.path.endsWith(".md"));
-  const { re, order } = journalRegex();
-  const yIdx = order.indexOf("Y") + 1;
-  const perYear = {};
-  for (const f of files) {
-    const m = f.path.match(re);
-    if (m) perYear[m[yIdx]] = (perYear[m[yIdx]] || 0) + 1;
+  const s = await snapshot();
+  const paths = [...s.files.keys()];
+  const count = (map, key) => map.set(key, (map.get(key) || 0) + 1);
+  const perYear = new Map();
+  const perFolder = new Map();
+  for (const p of paths) {
+    const date = dailyNoteDate(p);
+    if (date) count(perYear, date.slice(0, 4));
+    count(perFolder, p.includes("/") ? p.slice(0, p.indexOf("/")) : "(root)");
   }
-  const folders = {};
-  for (const f of files) {
-    const top = f.path.split("/")[0] || "(root)";
-    folders[top] = (folders[top] || 0) + 1;
-  }
-  const lines = [];
-  lines.push("Files: " + files.length + " (markdown: " + md.length + ")");
-  lines.push("");
-  lines.push("Daily notes per year:");
-  const years = Object.keys(perYear).sort();
-  for (const y of years) lines.push("  " + y + ": " + perYear[y]);
-  lines.push("");
-  lines.push("Top-level folders:");
-  for (const k of Object.keys(folders).sort()) lines.push("  " + k + ": " + folders[k] + " files");
-  return lines.join("\n");
+  const sorted = (map) => [...map].sort(([a], [b]) => (a < b ? -1 : 1));
+  return [
+    "Files: " + paths.length + " (markdown: " + paths.filter(isNote).length + ")",
+    "Total size: " + fmtSize(s.totalSize),
+    "Head commit: " + s.head.slice(0, 7),
+    "",
+    "Daily notes per year:",
+    ...sorted(perYear).map(([year, n]) => "  " + year + ": " + n),
+    "",
+    "Top-level folders:",
+    ...sorted(perFolder).map(([name, n]) => "  " + name + ": " + n + " files"),
+  ].join("\n");
 }
 
-// Most recent daily notes, newest first.
-async function recentJournal(limit) {
-  const cap = Math.max(1, Math.min(Number(limit) || 10, 100));
-  const files = await getAllFiles();
+async function recentJournal({ limit }) {
+  const s = await snapshot();
   const entries = [];
-  for (const f of files) {
-    const date = dailyNoteDate(f.path);
-    if (date) entries.push({ path: f.path, date: date });
+  for (const p of s.files.keys()) {
+    const date = dailyNoteDate(p);
+    if (date) entries.push(date + "  " + p);
   }
-  entries.sort((a, b) => b.date.localeCompare(a.date));
-  const top = entries.slice(0, cap);
-  return top.length
-    ? top.map((e) => e.date + "  " + e.path).join("\n")
+  entries.sort().reverse();
+  return entries.length
+    ? entries.slice(0, clamp(limit, 10, 1, 100)).join("\n")
     : "No daily notes found (check JOURNAL_TEMPLATE).";
 }
 
 // --- tool registry (single source of truth) --------------------------------------
-// Adding a tool = adding ONE entry here: {description, schema, run(args)}.
+// Adding a tool = adding ONE entry here. `writes: true` marks a tool that
+// commits (hidden and refused when VAULT_READONLY is set). Arguments are
+// checked against `props` / `required` before run() is called.
 
-const TOOL_IMPLS = {
+const str = (description) => ({ type: "string", description });
+const int = (description) => ({ type: "integer", description });
+const MESSAGE = str("Git commit message (optional; a default is used)");
+
+const TOOLS = {
   list_files: {
-    description: "List all files in the vault, optionally filtered by folder prefix.",
-    schema: {
-      type: "object",
-      properties: {
-        path: { type: "string", description: "Folder prefix, e.g. 'Journal/'" },
-      },
-      required: [],
+    title: "List files",
+    description:
+      "List the files in the vault with their sizes, optionally only those under a folder. " +
+      "Long lists are paged; the result says which offset continues.",
+    props: {
+      path: str("Folder to list, e.g. 'Journal/2025'. Omit for the whole vault."),
+      offset: int("Number of files to skip (default 0)"),
+      limit: int("Maximum files to return (default 1000)"),
     },
-    run: (a) => listFiles(a.path),
+    run: listFilesTool,
   },
   read_note: {
-    description: "Read a note's full text from the vault.",
-    schema: {
-      type: "object",
-      properties: { path: { type: "string" } },
-      required: ["path"],
+    title: "Read note",
+    description:
+      "Read a note's text (always the latest version). A long note is returned in parts; " +
+      "the result says which start_line continues.",
+    props: {
+      path: str("Path of the note, e.g. 'Projects/Plan.md'"),
+      start_line: int("First line to return, 1-based (default 1)"),
+      max_lines: int("Maximum number of lines to return (default: as many as fit)"),
     },
-    run: (a) => readNote(a.path),
+    required: ["path"],
+    run: readNote,
   },
   read_many: {
-    description: "Read up to 50 notes in one call (fetched in parallel).",
-    schema: {
-      type: "object",
-      properties: {
-        paths: { type: "array", items: { type: "string" }, description: "Note paths to read" },
+    title: "Read several notes",
+    description:
+      "Read up to 50 notes in one call. The result has a shared size budget: long notes " +
+      "are cut and marked, short ones are returned whole.",
+    props: {
+      paths: {
+        type: "array",
+        items: { type: "string" },
+        maxItems: READ_MANY_MAX,
+        description: "Paths of the notes to read",
       },
-      required: ["paths"],
     },
-    run: (a) => readMany(a.paths),
+    required: ["paths"],
+    run: readMany,
   },
   write_note: {
-    description: "Create or fully replace a note in the vault (one git commit via the Forgejo API).",
-    schema: {
-      type: "object",
-      properties: {
-        path: { type: "string" },
-        content: { type: "string" },
-        message: { type: "string", description: "Git commit message" },
-      },
-      required: ["path", "content"],
+    title: "Write note",
+    description:
+      "Create a note, or replace the whole content of an existing one (one git commit). " +
+      "To add to a note without replacing it, use append_note.",
+    props: {
+      path: str("Path of the note; folders are created implicitly"),
+      content: str("The complete new content of the note"),
+      message: MESSAGE,
     },
-    run: (a) => writeNote(a.path, a.content, a.message),
+    required: ["path", "content"],
+    writes: true,
+    annotations: { destructiveHint: true, idempotentHint: true },
+    run: writeNote,
   },
   append_note: {
+    title: "Append to note",
     description:
-      "Append text to the end of a note (creates the note if missing). Ideal for append-only journal entries.",
-    schema: {
-      type: "object",
-      properties: {
-        path: { type: "string" },
-        content: { type: "string", description: "Text to append" },
-        message: { type: "string", description: "Git commit message" },
-      },
-      required: ["path", "content"],
+      "Append text to the end of a note (one git commit); creates the note if it is missing. " +
+      "Existing content is never changed.",
+    props: {
+      path: str("Path of the note"),
+      content: str("Text to append"),
+      message: MESSAGE,
     },
-    run: (a) => appendNote(a.path, a.content, a.message),
+    required: ["path", "content"],
+    writes: true,
+    annotations: { destructiveHint: false, idempotentHint: false },
+    run: appendNote,
   },
   journal_append: {
+    title: "Append to today's journal",
     description:
-      "Append to today's daily note (timezone-aware, path from JOURNAL_TEMPLATE, created if missing).",
-    schema: {
-      type: "object",
-      properties: {
-        content: { type: "string", description: "Text to append" },
-        message: { type: "string", description: "Git commit message" },
-      },
-      required: ["content"],
+      "Append text to today's daily note (date taken in the vault's timezone); creates the " +
+      "note if it is missing. Returns the path that was written.",
+    props: {
+      content: str("Text to append"),
+      message: MESSAGE,
     },
-    run: (a) => journalAppend(a.content, a.message),
+    required: ["content"],
+    writes: true,
+    annotations: { destructiveHint: false, idempotentHint: false },
+    run: journalAppend,
   },
   delete_note: {
-    description: "Delete a note from the vault (one git commit).",
-    schema: {
-      type: "object",
-      properties: {
-        path: { type: "string" },
-        message: { type: "string", description: "Git commit message" },
-      },
-      required: ["path"],
+    title: "Delete note",
+    description: "Delete a note (one git commit; it stays recoverable from git history).",
+    props: {
+      path: str("Path of the note to delete"),
+      message: MESSAGE,
     },
-    run: (a) => deleteNote(a.path, a.message),
+    required: ["path"],
+    writes: true,
+    annotations: { destructiveHint: true, idempotentHint: true },
+    run: deleteNote,
   },
   move_note: {
+    title: "Move or rename note",
     description:
-      "Move/rename a note. Forgejo has no atomic rename, so this creates two commits (copy, then delete). Fails if the target path already exists.",
-    schema: {
-      type: "object",
-      properties: {
-        old_path: { type: "string" },
-        new_path: { type: "string" },
-        message: { type: "string", description: "Git commit message" },
-      },
-      required: ["old_path", "new_path"],
+      "Move or rename a note or attachment in one git commit. Fails if the target path " +
+      "already exists. Links in other notes are not rewritten.",
+    props: {
+      old_path: str("Current path"),
+      new_path: str("New path; folders are created implicitly"),
+      message: MESSAGE,
     },
-    run: (a) => moveNote(a.old_path, a.new_path, a.message),
+    required: ["old_path", "new_path"],
+    writes: true,
+    annotations: { destructiveHint: false, idempotentHint: false },
+    run: moveNote,
   },
   create_folder: {
+    title: "Create folder",
     description:
-      "Create a folder by writing a _folder.md placeholder inside it (git folders only exist once they contain a file).",
-    schema: {
-      type: "object",
-      properties: {
-        path: { type: "string", description: "Folder path" },
-        title: { type: "string", description: "Optional title for the _folder.md" },
-      },
-      required: ["path"],
+      "Create a folder by committing a _folder.md placeholder inside it (git has no empty " +
+      "folders). Writing a note into a new folder also creates it.",
+    props: {
+      path: str("Path of the folder"),
+      title: str("Optional heading for the placeholder note"),
     },
-    run: (a) => createFolder(a.path, a.title),
+    required: ["path"],
+    writes: true,
+    annotations: { destructiveHint: false, idempotentHint: false },
+    run: createFolder,
   },
   search_vault: {
+    title: "Search vault",
     description:
-      "Search all markdown notes in the vault for a term; returns path:line matches. Reads files in parallel; default 200 files, raise 'limit' up to 500 for wider coverage.",
-    schema: {
-      type: "object",
-      properties: {
-        query: { type: "string" },
-        limit: { type: "number", description: "Max files to read (default 200, max 500)" },
-      },
-      required: ["query"],
+      "Case-insensitive text search over every markdown note in the vault, plus file " +
+      "names. Returns 'path:line: text' matches.",
+    props: {
+      query: str("Text to look for (plain text, not a regular expression)"),
+      path: str("Only search under this folder (optional)"),
+      limit: int("Maximum matches to return (default 50, max 200)"),
     },
-    run: (a) => searchVault(a.query, a.limit),
+    required: ["query"],
+    run: searchVault,
   },
   get_note_history: {
-    description: "Commit history of a note: sha, date, message.",
-    schema: {
-      type: "object",
-      properties: {
-        path: { type: "string" },
-        limit: { type: "number", description: "Max commits (default 20, max 100)" },
-      },
-      required: ["path"],
+    title: "Note history",
+    description: "Commit history of a note, newest first: short sha, date, message.",
+    props: {
+      path: str("Path of the note"),
+      limit: int("Maximum commits to return (default 20, max 100)"),
     },
-    run: (a) => getNoteHistory(a.path, a.limit),
+    required: ["path"],
+    run: getNoteHistory,
   },
   vault_stats: {
-    description: "Vault overview: file counts, daily notes per year, top-level folder sizes.",
-    schema: { type: "object", properties: {}, required: [] },
-    run: () => vaultStats(),
+    title: "Vault statistics",
+    description: "Vault overview: file counts, total size, daily notes per year, top-level folders.",
+    props: {},
+    run: vaultStats,
   },
   recent_journal: {
-    description: "List the most recent daily notes, newest first.",
-    schema: {
-      type: "object",
-      properties: {
-        limit: { type: "number", description: "How many entries (default 10, max 100)" },
-      },
-      required: [],
+    title: "Recent journal entries",
+    description: "List the most recent daily notes (date and path), newest first.",
+    props: {
+      limit: int("How many entries (default 10, max 100)"),
     },
-    run: (a) => recentJournal(a.limit),
+    run: recentJournal,
   },
 };
 
+const toolAvailable = (tool) => !(READONLY && tool.writes);
+
+function describeTool(name, tool) {
+  return {
+    name,
+    title: tool.title,
+    description: tool.description,
+    inputSchema: {
+      type: "object",
+      properties: tool.props,
+      required: tool.required || [],
+      additionalProperties: false,
+    },
+    annotations: tool.writes ? tool.annotations : { readOnlyHint: true },
+  };
+}
+
+// Check arguments against a tool's schema. Returns a clean copy; throws a
+// message the model can act on.
+function checkArgs(tool, args) {
+  if (args === null || typeof args !== "object" || Array.isArray(args)) {
+    throw new Error("arguments must be an object");
+  }
+  const clean = {};
+  for (const [key, value] of Object.entries(args)) {
+    const spec = tool.props[key];
+    if (!spec) {
+      const known = Object.keys(tool.props).join(", ") || "none";
+      throw new Error("Unknown argument '" + key + "' (accepted: " + known + ")");
+    }
+    if (value == null) continue;
+    if (spec.type === "string") {
+      if (typeof value !== "string") throw new Error("'" + key + "' must be a string");
+      clean[key] = value;
+    } else if (spec.type === "integer") {
+      const n = typeof value === "string" && value.trim() ? Number(value) : value;
+      if (!Number.isInteger(n)) throw new Error("'" + key + "' must be an integer");
+      clean[key] = n;
+    } else {
+      if (!Array.isArray(value) || value.some((v) => typeof v !== "string")) {
+        throw new Error("'" + key + "' must be an array of strings");
+      }
+      clean[key] = value;
+    }
+  }
+  for (const key of tool.required || []) {
+    if (clean[key] === undefined) throw new Error("Missing required argument '" + key + "'");
+  }
+  return clean;
+}
+
 // --- JSON-RPC dispatch (stateless Streamable HTTP) -----------------------------
 
-const PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
+const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-async function dispatch(msg) {
-  switch (msg.method) {
+class RpcError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+  }
+}
+
+async function callTool(params) {
+  const name = params?.name;
+  const tool = Object.hasOwn(TOOLS, name) ? TOOLS[name] : null;
+  if (!tool) throw new RpcError(-32602, "Unknown tool: " + name);
+  let text;
+  let isError = false;
+  try {
+    if (!toolAvailable(tool)) throw new Error("The vault is read-only (VAULT_READONLY is set)");
+    text = await tool.run(checkArgs(tool, params.arguments ?? {}));
+    if (text.length > MAX_OUTPUT_CHARS + 2000) {
+      text = text.slice(0, MAX_OUTPUT_CHARS) + "\n\n[Output cut at " + MAX_OUTPUT_CHARS + " characters]";
+    }
+  } catch (e) {
+    // Tool failures go inside the result (per MCP) so the model can react.
+    text = "Error: " + errorText(e);
+    isError = true;
+  }
+  return isError ? { content: [{ type: "text", text }], isError } : { content: [{ type: "text", text }] };
+}
+
+async function dispatch(method, params) {
+  switch (method) {
     case "initialize":
       return {
-        protocolVersion: PROTOCOL_VERSIONS.includes(msg.params?.protocolVersion)
-          ? msg.params.protocolVersion
-          : "2025-06-18",
+        protocolVersion: PROTOCOL_VERSIONS.includes(params?.protocolVersion)
+          ? params.protocolVersion
+          : PROTOCOL_VERSIONS[0],
         capabilities: { tools: { listChanged: false } },
-        serverInfo: { name: "forgejo-vault-mcp", version: "4.0.0" },
+        serverInfo: { name: "forgejo-vault-mcp", title: "Obsidian vault (Forgejo)", version: VERSION },
         instructions: MCP_INSTRUCTIONS,
       };
     case "ping":
       return {};
     case "tools/list":
       return {
-        tools: Object.entries(TOOL_IMPLS).map(([name, t]) => ({
-          name: name,
-          description: t.description,
-          inputSchema: t.schema,
-        })),
+        tools: Object.entries(TOOLS)
+          .filter(([, tool]) => toolAvailable(tool))
+          .map(([name, tool]) => describeTool(name, tool)),
       };
-    case "tools/call": {
-      const name = msg.params?.name;
-      const args = msg.params?.arguments || {};
-      const tool = TOOL_IMPLS[name];
-      if (!tool) {
-        return { content: [{ type: "text", text: "Unknown tool: " + name }], isError: true };
-      }
-      try {
-        const text = await tool.run(args);
-        return { content: [{ type: "text", text: text }] };
-      } catch (e) {
-        // Tool execution failure: report inside the result, per MCP spec.
-        return {
-          content: [{ type: "text", text: "Error: " + String(e?.message || e) }],
-          isError: true,
-        };
-      }
-    }
+    case "tools/call":
+      return callTool(params);
     default:
-      throw new Error("Unknown method: " + msg.method);
+      throw new RpcError(-32601, "Method not found: " + method);
   }
 }
 
-function jsonRpcError(id, code, message) {
-  return { jsonrpc: "2.0", id: id, error: { code: code, message: message } };
+function rpcError(id, code, message) {
+  return { jsonrpc: "2.0", id, error: { code, message } };
 }
 
-// Handle one JSON-RPC message; null for notifications (no response expected).
+// Handle one JSON-RPC message. Returns null when no reply is due
+// (notifications, and responses sent by the client).
 async function handleMessage(msg) {
-  if (!msg || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
-    return jsonRpcError(msg?.id ?? null, -32600, "Invalid Request");
+  if (msg === null || typeof msg !== "object" || Array.isArray(msg) || msg.jsonrpc !== "2.0") {
+    return rpcError(null, -32600, "Invalid Request");
+  }
+  if (typeof msg.method !== "string") {
+    return "result" in msg || "error" in msg ? null : rpcError(msg.id ?? null, -32600, "Invalid Request");
   }
   if (msg.id === undefined || msg.id === null) return null; // notification
   try {
-    const result = await dispatch(msg);
-    return { jsonrpc: "2.0", id: msg.id, result: result };
+    return { jsonrpc: "2.0", id: msg.id, result: await dispatch(msg.method, msg.params) };
   } catch (e) {
-    const known = String(e?.message || "").startsWith("Unknown method");
-    return jsonRpcError(msg.id, known ? -32601 : -32603, String(e?.message || e));
+    if (e instanceof RpcError) return rpcError(msg.id, e.code, e.message);
+    console.error("forgejo-vault-mcp: internal error:", e);
+    return rpcError(msg.id, -32603, "Internal error");
   }
 }
 
-// --- Scaleway Serverless Function handler ---------------------------------------
-// Event:  { httpMethod, headers, body, isBase64Encoded, path, ... }
-// Result: { statusCode, body: string, headers }
+// --- HTTP handler ------------------------------------------------------------------
 
+const JSON_HEADERS = { "Content-Type": "application/json" };
+const reply = (statusCode, obj, headers) => ({
+  statusCode,
+  body: obj === undefined ? "" : JSON.stringify(obj),
+  headers: { ...JSON_HEADERS, ...headers },
+});
+const ACCEPTED = { statusCode: 202, body: "", headers: {} };
+
+const digest = (text) => createHash("sha256").update(text).digest();
+
+function authorized(header) {
+  const presented = /^Bearer\s+(\S+)\s*$/i.exec(header || "")?.[1];
+  return !!presented && timingSafeEqual(digest(presented), digest(API_KEY));
+}
+
+// Scaleway Serverless Function entry point (see the header for the shapes).
 export async function handle(event) {
-  event = event || {};
-  const headers = lowercaseKeys(event.headers || {});
-  const proto = headers["mcp-protocol-version"] || "2025-06-18";
-  const respond = (statusCode, obj) => ({
-    statusCode: statusCode,
-    body: obj === undefined ? "" : JSON.stringify(obj),
-    headers: { "Content-Type": "application/json", "MCP-Protocol-Version": proto },
-  });
-
-  if (!REPO || !TOKEN || !API_KEY) {
-    return respond(500, {
-      error: "server misconfigured: missing VAULT_REPO, FORGEJO_TOKEN or MCP_API_KEY",
-    });
+  try {
+    return await route(event || {});
+  } catch (e) {
+    console.error("forgejo-vault-mcp: unhandled error:", e);
+    return reply(500, rpcError(null, -32603, "Internal error"));
   }
+}
+
+async function route(event) {
+  const headers = {};
+  for (const [k, v] of Object.entries(event.headers || {})) headers[k.toLowerCase()] = String(v);
 
   // Stateless Streamable HTTP: only POST is meaningful.
-  const method = (event.httpMethod || event.method || "POST").toUpperCase();
-  if (method !== "POST") {
-    return { statusCode: 405, body: "", headers: { Allow: "POST" } };
-  }
+  const method = String(event.httpMethod || event.method || "POST").toUpperCase();
+  if (method !== "POST") return { statusCode: 405, body: "", headers: { Allow: "POST" } };
 
-  if (headers["authorization"] !== "Bearer " + API_KEY) {
-    return respond(401, { error: "unauthorized" });
+  // Without a key nobody can authenticate, so say so (and nothing more).
+  if (!API_KEY) {
+    console.error("forgejo-vault-mcp: " + CONFIG_ERROR);
+    return reply(500, { error: "server misconfigured" });
   }
-
-  // Body: string, or object if the runtime pre-parsed it; decode if base64.
-  let raw = typeof event.body === "string" ? event.body : JSON.stringify(event.body);
-  if (event.isBase64Encoded) {
-    raw = Buffer.from(raw, "base64").toString("utf8");
+  if (!authorized(headers.authorization)) {
+    return reply(401, { error: "unauthorized" }, { "WWW-Authenticate": "Bearer" });
   }
+  if (CONFIG_ERROR) return reply(500, { error: "server misconfigured: " + CONFIG_ERROR });
 
-  let payload;
-  try {
-    payload = JSON.parse(raw);
-  } catch (e) {
-    return respond(400, jsonRpcError(null, -32700, "Parse error"));
-  }
-
-  // Defensive batch tolerance (batching was removed in MCP 2025-06-18,
-  // but accepting arrays costs nothing and helps older clients).
-  if (Array.isArray(payload)) {
-    const responses = [];
-    for (const m of payload) {
-      const r = await handleMessage(m);
-      if (r) responses.push(r);
+  // Body: a string (base64 if flagged), or an object if the runtime parsed it.
+  let payload = event.body;
+  if (typeof payload === "string") {
+    try {
+      payload = JSON.parse(
+        event.isBase64Encoded ? Buffer.from(payload, "base64").toString("utf8") : payload
+      );
+    } catch {
+      return reply(400, rpcError(null, -32700, "Parse error"));
     }
-    return responses.length
-      ? respond(200, responses)
-      : { statusCode: 202, body: "", headers: {} };
+  }
+
+  // Batches were removed in MCP 2025-06-18, but accepting them costs nothing
+  // and keeps older clients working. Messages run in order.
+  if (Array.isArray(payload)) {
+    if (!payload.length) return reply(400, rpcError(null, -32600, "Invalid Request"));
+    const responses = [];
+    for (const msg of payload) {
+      const response = await handleMessage(msg);
+      if (response) responses.push(response);
+    }
+    return responses.length ? reply(200, responses) : ACCEPTED;
   }
 
   const response = await handleMessage(payload);
-  return response ? respond(200, response) : { statusCode: 202, body: "", headers: {} };
+  return response ? reply(200, response) : ACCEPTED;
 }
 
-function lowercaseKeys(h) {
-  const out = {};
-  for (const k of Object.keys(h)) out[k.toLowerCase()] = String(h[k]);
-  return out;
+// --- standalone server: `node vault-mcp.js` ------------------------------------------
+// Not used on Scaleway (the platform imports this file and calls handle()).
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  import("node:http").then(({ createServer }) => {
+    const port = Number(env.PORT) || 8787;
+    const host = env.HOST || "127.0.0.1";
+    createServer(async (req, res) => {
+      try {
+        const chunks = [];
+        let size = 0;
+        for await (const chunk of req) {
+          size += chunk.length;
+          if (size > 16 * 1024 * 1024) {
+            res.writeHead(413).end();
+            req.destroy();
+            return;
+          }
+          chunks.push(chunk);
+        }
+        const out = await handle({
+          httpMethod: req.method,
+          headers: req.headers,
+          body: Buffer.concat(chunks).toString("utf8"),
+        });
+        res.writeHead(out.statusCode, out.headers).end(out.body);
+      } catch {
+        res.destroy();
+      }
+    }).listen(port, host, () => {
+      console.log("forgejo-vault-mcp " + VERSION + " listening on http://" + host + ":" + port);
+      if (CONFIG_ERROR) console.error("Configuration problem: " + CONFIG_ERROR);
+    });
+  });
 }
