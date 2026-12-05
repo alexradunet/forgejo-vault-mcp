@@ -1,0 +1,341 @@
+[
+  {
+    "name": "list_files",
+    "title": "List files",
+    "description": "List the files in the vault with their sizes, optionally only those under a folder. Long lists are paged; the result says which offset continues.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Folder to list, e.g. 'Journal/2025'. Omit for the whole vault."
+        },
+        "offset": {
+          "type": "integer",
+          "description": "Number of files to skip (default 0)"
+        },
+        "limit": {
+          "type": "integer",
+          "description": "Maximum files to return (default 1000)"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "read_note",
+    "title": "Read note",
+    "description": "Read a note's text (always the latest version). A long note is returned in parts; the result says which start_line continues.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Path of the note, e.g. 'Projects/Plan.md'"
+        },
+        "start_line": {
+          "type": "integer",
+          "description": "First line to return, 1-based (default 1)"
+        },
+        "max_lines": {
+          "type": "integer",
+          "description": "Maximum number of lines to return (default: as many as fit)"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "read_many",
+    "title": "Read several notes",
+    "description": "Read up to 50 notes in one call. The result has a shared size budget: long notes are cut and marked, short ones are returned whole.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 50,
+          "description": "Paths of the notes to read"
+        }
+      },
+      "required": [
+        "paths"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "write_note",
+    "title": "Write note",
+    "description": "Create a note, or replace the whole content of an existing one (one git commit). To add to a note without replacing it, use append_note.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Path of the note; folders are created implicitly"
+        },
+        "content": {
+          "type": "string",
+          "description": "The complete new content of the note"
+        },
+        "message": {
+          "type": "string",
+          "description": "Git commit message (optional; a default is used)"
+        }
+      },
+      "required": [
+        "path",
+        "content"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": true
+    }
+  },
+  {
+    "name": "append_note",
+    "title": "Append to note",
+    "description": "Append text to the end of a note (one git commit); creates the note if it is missing. Existing content is never changed.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Path of the note"
+        },
+        "content": {
+          "type": "string",
+          "description": "Text to append"
+        },
+        "message": {
+          "type": "string",
+          "description": "Git commit message (optional; a default is used)"
+        }
+      },
+      "required": [
+        "path",
+        "content"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false
+    }
+  },
+  {
+    "name": "journal_append",
+    "title": "Append to today's journal",
+    "description": "Append text to today's daily note (date taken in the vault's timezone); creates the note if it is missing. Returns the path that was written.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "type": "string",
+          "description": "Text to append"
+        },
+        "message": {
+          "type": "string",
+          "description": "Git commit message (optional; a default is used)"
+        }
+      },
+      "required": [
+        "content"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false
+    }
+  },
+  {
+    "name": "delete_note",
+    "title": "Delete note",
+    "description": "Delete a note (one git commit; it stays recoverable from git history).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Path of the note to delete"
+        },
+        "message": {
+          "type": "string",
+          "description": "Git commit message (optional; a default is used)"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": true
+    }
+  },
+  {
+    "name": "move_note",
+    "title": "Move or rename note",
+    "description": "Move or rename a note or attachment in one git commit. Fails if the target path already exists. Links in other notes are not rewritten.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "old_path": {
+          "type": "string",
+          "description": "Current path"
+        },
+        "new_path": {
+          "type": "string",
+          "description": "New path; folders are created implicitly"
+        },
+        "message": {
+          "type": "string",
+          "description": "Git commit message (optional; a default is used)"
+        }
+      },
+      "required": [
+        "old_path",
+        "new_path"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false
+    }
+  },
+  {
+    "name": "create_folder",
+    "title": "Create folder",
+    "description": "Create a folder by committing a _folder.md placeholder inside it (git has no empty folders). Writing a note into a new folder also creates it.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Path of the folder"
+        },
+        "title": {
+          "type": "string",
+          "description": "Optional heading for the placeholder note"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false
+    }
+  },
+  {
+    "name": "search_vault",
+    "title": "Search vault",
+    "description": "Case-insensitive text search over every markdown note in the vault, plus file names. Returns 'path:line: text' matches.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "Text to look for (plain text, not a regular expression)"
+        },
+        "path": {
+          "type": "string",
+          "description": "Only search under this folder (optional)"
+        },
+        "limit": {
+          "type": "integer",
+          "description": "Maximum matches to return (default 50, max 200)"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "get_note_history",
+    "title": "Note history",
+    "description": "Commit history of a note, newest first: short sha, date, message.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Path of the note"
+        },
+        "limit": {
+          "type": "integer",
+          "description": "Maximum commits to return (default 20, max 100)"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "vault_stats",
+    "title": "Vault statistics",
+    "description": "Vault overview: file counts, total size, daily notes per year, top-level folders.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "recent_journal",
+    "title": "Recent journal entries",
+    "description": "List the most recent daily notes (date and path), newest first.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "limit": {
+          "type": "integer",
+          "description": "How many entries (default 10, max 100)"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  }
+]

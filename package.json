@@ -1,14 +1,13 @@
 {
   "name": "forgejo-vault-mcp",
-  "version": "5.0.2",
-  "description": "Stateless MCP server for an Obsidian vault stored on Forgejo / Gitea / Codeberg",
+  "description": "Self-hosted, stateless MCP servers that connect AI clients to your own applications",
   "license": "MIT",
   "private": true,
   "type": "module",
-  "main": "vault-mcp.js",
-  "engines": { "node": ">=20" },
+  "engines": { "node": ">=24" },
   "scripts": {
-    "start": "node vault-mcp.js",
+    "start": "node servers/notes-forgejo/vault-mcp.js",
+    "sync": "node scripts/sync-core.js",
     "test": "node --test"
   }
 }

@@ -1,4 +1,4 @@
-// forgejo-vault-mcp v5.0.2
+// forgejo-vault-mcp v5.1.0
 // A stateless MCP server that exposes an Obsidian vault stored in a
 // Forgejo / Gitea / Codeberg git repository to any MCP client.
 //
@@ -8,13 +8,24 @@
 //     notifications -> runs on any scale-to-zero platform.
 //   - Git-native: every write is a real commit; history is the audit log.
 //
-// Two ways to run it:
+// The file has two parts. Everything about the vault is written here. The
+// part marked "mcp-core" near the end (protocol, Bearer check, hosts) is the
+// same in every server of the repository this file comes from: it is edited in
+// core/mcp-core.js and copied in by `npm run sync`.
+//
+// MCP revisions: 2026-07-28 (no handshake; `server/discover`) and the older
+// 2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05 (`initialize` handshake), on
+// the same URL.
+//
+// Three ways to run it (Node >= 24):
 //   1. Scaleway Serverless Functions (Node.js runtime): handler "<file>.handle".
 //      Event:  { httpMethod, headers, body, isBase64Encoded, ... }
 //      Result: { statusCode, body: string, headers }
-//   2. Anywhere Node >= 20 runs:  node vault-mcp.js
+//   2. Standalone:  node vault-mcp.js
 //      Starts a plain HTTP server on HOST:PORT (default 127.0.0.1:8787) around
 //      the same handle(). Put TLS in front of it before exposing it.
+//   3. Hosts that take a web-standard handler: the default export is
+//      { fetch(Request) -> Response }.
 //
 // Environment variables:
 //   Required:
@@ -42,11 +53,9 @@
 // before the code touches the git host. Note paths are validated so that no
 // tool call can address anything outside the vault repository.
 
-import { createHash, timingSafeEqual } from "node:crypto";
 import { gunzipSync } from "node:zlib";
-import { pathToFileURL } from "node:url";
 
-const VERSION = "5.0.2";
+const VERSION = "5.1.0";
 
 const env = process.env;
 const REPO = (env.VAULT_REPO || "").trim();
@@ -115,10 +124,6 @@ function configError() {
 // --- small utilities ---------------------------------------------------------
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-const clamp = (value, fallback, min, max) => Math.min(max, Math.max(min, value ?? fallback));
-
-const errorText = (e) => String(e?.message || e);
 
 const isNote = (path) => path.toLowerCase().endsWith(".md");
 
@@ -1138,224 +1143,390 @@ const TOOLS = {
   },
 };
 
-const toolAvailable = (tool) => !(READONLY && tool.writes);
+// >>> mcp-core (copied from core/mcp-core.js by `npm run sync`; edit it there) >>>
+// --- shared core: protocol, auth, hosts ---------------------------------------------
 
-function describeTool(name, tool) {
-  return {
-    name,
-    title: tool.title,
-    description: tool.description,
-    inputSchema: {
-      type: "object",
-      properties: tool.props,
-      required: tool.required || [],
-      additionalProperties: false,
-    },
-    annotations: tool.writes ? tool.annotations : { readOnlyHint: true },
-  };
-}
+import { createHash, timingSafeEqual } from "node:crypto";
+import { pathToFileURL } from "node:url";
 
-// Check arguments against a tool's schema. Returns a clean copy; throws a
-// message the model can act on.
-function checkArgs(tool, args) {
-  if (args === null || typeof args !== "object" || Array.isArray(args)) {
-    throw new Error("arguments must be an object");
-  }
-  const clean = {};
-  for (const [key, value] of Object.entries(args)) {
-    const spec = tool.props[key];
-    if (!spec) {
-      const known = Object.keys(tool.props).join(", ") || "none";
-      throw new Error("Unknown argument '" + key + "' (accepted: " + known + ")");
-    }
-    if (value == null) continue;
-    if (spec.type === "string") {
-      if (typeof value !== "string") throw new Error("'" + key + "' must be a string");
-      clean[key] = value;
-    } else if (spec.type === "integer") {
-      const n = typeof value === "string" && value.trim() ? Number(value) : value;
-      if (!Number.isInteger(n)) throw new Error("'" + key + "' must be an integer");
-      clean[key] = n;
-    } else {
-      if (!Array.isArray(value) || value.some((v) => typeof v !== "string")) {
-        throw new Error("'" + key + "' must be an array of strings");
-      }
-      clean[key] = value;
-    }
-  }
-  for (const key of tool.required || []) {
-    if (clean[key] === undefined) throw new Error("Missing required argument '" + key + "'");
-  }
-  return clean;
-}
+const CORE_VERSION = "1.0.0";
 
-// --- JSON-RPC dispatch (stateless Streamable HTTP) -----------------------------
+// Two protocol eras are served on the same endpoint. Modern requests carry
+// their version in `_meta` and need no handshake; legacy clients open with
+// `initialize`.
+const MCP_MODERN = ["2026-07-28"];
+const MCP_LEGACY = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const MCP_META = "io.modelcontextprotocol/";
+const LIST_TTL_MS = 300000; // how long a client may reuse the tool list
+const BODY_MAX_BYTES = 16 * 1024 * 1024; // request body, where the host does not cap it
 
-const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+const clamp = (value, fallback, min, max) => Math.min(max, Math.max(min, value ?? fallback));
 
+const errorText = (e) => String(e?.message || e);
+
+// True when the file at `metaUrl` (pass import.meta.url) is the one node was
+// started with, as opposed to being imported.
+const isMain = (metaUrl) => !!process.argv[1] && metaUrl === pathToFileURL(process.argv[1]).href;
+
+// A protocol-level failure. `status` is the HTTP status it travels with.
 class RpcError extends Error {
-  constructor(code, message) {
+  constructor(code, message, status = 200, data) {
     super(message);
     this.code = code;
+    this.status = status;
+    this.data = data;
   }
 }
 
-async function callTool(params) {
-  const name = params?.name;
-  const tool = Object.hasOwn(TOOLS, name) ? TOOLS[name] : null;
-  if (!tool) throw new RpcError(-32602, "Unknown tool: " + name);
-  let text;
-  let isError = false;
-  try {
-    if (!toolAvailable(tool)) throw new Error("The vault is read-only (VAULT_READONLY is set)");
-    text = await tool.run(checkArgs(tool, params.arguments ?? {}));
-    if (text.length > MAX_OUTPUT_CHARS + 2000) {
-      text = text.slice(0, MAX_OUTPUT_CHARS) + "\n\n[Output cut at " + MAX_OUTPUT_CHARS + " characters]";
+// Build a server from a table of tools.
+//   name, title, version   what the server calls itself
+//   instructions           guidance text sent to the client
+//   tools                  { tool_name: { title, description, props, required,
+//                            writes, annotations, run(args) -> string } }
+//   apiKey                 the Bearer key clients must present
+//   configError            null, or why this deployment cannot work
+//   maxOutputChars         cap on one tool result
+//   readOnly               hide and refuse every tool marked `writes`
+//   readOnlyMessage        what a refused write is told
+// Returns { handle, fetch, listen }: one entry point per kind of host.
+function mcpServer({
+  name,
+  title,
+  version,
+  instructions,
+  tools,
+  apiKey,
+  configError = null,
+  maxOutputChars,
+  readOnly = false,
+  readOnlyMessage = "This server is read-only",
+}) {
+  const serverInfo = { name, title, version };
+  const capabilities = { tools: { listChanged: false } };
+  const supported = [...MCP_MODERN, ...MCP_LEGACY];
+
+  // --- tools ---
+
+  const toolAvailable = (tool) => !(readOnly && tool.writes);
+
+  function describeTool(toolName, tool) {
+    return {
+      name: toolName,
+      title: tool.title,
+      description: tool.description,
+      inputSchema: {
+        type: "object",
+        properties: tool.props,
+        required: tool.required || [],
+        additionalProperties: false,
+      },
+      annotations: tool.writes ? tool.annotations : { readOnlyHint: true },
+    };
+  }
+
+  const listTools = () => ({
+    tools: Object.entries(tools)
+      .filter(([, tool]) => toolAvailable(tool))
+      .map(([toolName, tool]) => describeTool(toolName, tool)),
+  });
+
+  // Check arguments against a tool's schema. Returns a clean copy; throws a
+  // message the model can act on.
+  function checkArgs(tool, args) {
+    if (args === null || typeof args !== "object" || Array.isArray(args)) {
+      throw new Error("arguments must be an object");
     }
-  } catch (e) {
-    // Tool failures go inside the result (per MCP) so the model can react.
-    text = "Error: " + errorText(e);
-    isError = true;
+    const clean = {};
+    for (const [key, value] of Object.entries(args)) {
+      const spec = Object.hasOwn(tool.props, key) ? tool.props[key] : null;
+      if (!spec) {
+        const known = Object.keys(tool.props).join(", ") || "none";
+        throw new Error("Unknown argument '" + key + "' (accepted: " + known + ")");
+      }
+      if (value == null) continue;
+      if (spec.type === "string") {
+        if (typeof value !== "string") throw new Error("'" + key + "' must be a string");
+        clean[key] = value;
+      } else if (spec.type === "integer") {
+        const n = typeof value === "string" && value.trim() ? Number(value) : value;
+        if (!Number.isInteger(n)) throw new Error("'" + key + "' must be an integer");
+        clean[key] = n;
+      } else {
+        if (!Array.isArray(value) || value.some((v) => typeof v !== "string")) {
+          throw new Error("'" + key + "' must be an array of strings");
+        }
+        clean[key] = value;
+      }
+    }
+    for (const key of tool.required || []) {
+      if (clean[key] === undefined) throw new Error("Missing required argument '" + key + "'");
+    }
+    return clean;
   }
-  return isError ? { content: [{ type: "text", text }], isError } : { content: [{ type: "text", text }] };
-}
 
-async function dispatch(method, params) {
-  switch (method) {
-    case "initialize":
-      return {
-        protocolVersion: PROTOCOL_VERSIONS.includes(params?.protocolVersion)
-          ? params.protocolVersion
-          : PROTOCOL_VERSIONS[0],
-        capabilities: { tools: { listChanged: false } },
-        serverInfo: { name: "forgejo-vault-mcp", title: "Obsidian vault (Forgejo)", version: VERSION },
-        instructions: MCP_INSTRUCTIONS,
-      };
-    case "ping":
-      return {};
-    case "tools/list":
-      return {
-        tools: Object.entries(TOOLS)
-          .filter(([, tool]) => toolAvailable(tool))
-          .map(([name, tool]) => describeTool(name, tool)),
-      };
-    case "tools/call":
-      return callTool(params);
-    default:
-      throw new RpcError(-32601, "Method not found: " + method);
-  }
-}
-
-function rpcError(id, code, message) {
-  return { jsonrpc: "2.0", id, error: { code, message } };
-}
-
-// Handle one JSON-RPC message. Returns null when no reply is due
-// (notifications, and responses sent by the client).
-async function handleMessage(msg) {
-  if (msg === null || typeof msg !== "object" || Array.isArray(msg) || msg.jsonrpc !== "2.0") {
-    return rpcError(null, -32600, "Invalid Request");
-  }
-  if (typeof msg.method !== "string") {
-    return "result" in msg || "error" in msg ? null : rpcError(msg.id ?? null, -32600, "Invalid Request");
-  }
-  if (msg.id === undefined || msg.id === null) return null; // notification
-  try {
-    return { jsonrpc: "2.0", id: msg.id, result: await dispatch(msg.method, msg.params) };
-  } catch (e) {
-    if (e instanceof RpcError) return rpcError(msg.id, e.code, e.message);
-    console.error("forgejo-vault-mcp: internal error:", e);
-    return rpcError(msg.id, -32603, "Internal error");
-  }
-}
-
-// --- HTTP handler ------------------------------------------------------------------
-
-const JSON_HEADERS = { "Content-Type": "application/json" };
-const reply = (statusCode, obj, headers) => ({
-  statusCode,
-  body: obj === undefined ? "" : JSON.stringify(obj),
-  headers: { ...JSON_HEADERS, ...headers },
-});
-const ACCEPTED = { statusCode: 202, body: "", headers: {} };
-
-const digest = (text) => createHash("sha256").update(text).digest();
-
-function authorized(header) {
-  const presented = /^Bearer\s+(\S+)\s*$/i.exec(header || "")?.[1];
-  return !!presented && timingSafeEqual(digest(presented), digest(API_KEY));
-}
-
-// Scaleway Serverless Function entry point (see the header for the shapes).
-export async function handle(event) {
-  try {
-    return await route(event || {});
-  } catch (e) {
-    console.error("forgejo-vault-mcp: unhandled error:", e);
-    return reply(500, rpcError(null, -32603, "Internal error"));
-  }
-}
-
-async function route(event) {
-  const headers = {};
-  for (const [k, v] of Object.entries(event.headers || {})) headers[k.toLowerCase()] = String(v);
-
-  // Stateless Streamable HTTP: only POST is meaningful.
-  const method = String(event.httpMethod || event.method || "POST").toUpperCase();
-  if (method !== "POST") return { statusCode: 405, body: "", headers: { Allow: "POST" } };
-
-  // Without a key nobody can authenticate, so say so (and nothing more).
-  if (!API_KEY) {
-    console.error("forgejo-vault-mcp: " + CONFIG_ERROR);
-    return reply(500, { error: "server misconfigured" });
-  }
-  if (!authorized(headers.authorization)) {
-    return reply(401, { error: "unauthorized" }, { "WWW-Authenticate": "Bearer" });
-  }
-  if (CONFIG_ERROR) return reply(500, { error: "server misconfigured: " + CONFIG_ERROR });
-
-  // Body: a string (base64 if flagged), or an object if the runtime parsed it.
-  let payload = event.body;
-  if (typeof payload === "string") {
+  async function callTool(params) {
+    const toolName = params?.name;
+    const tool = Object.hasOwn(tools, toolName) ? tools[toolName] : null;
+    if (!tool) throw new RpcError(-32602, "Unknown tool: " + toolName);
+    let text;
+    let isError = false;
     try {
-      payload = JSON.parse(
-        event.isBase64Encoded ? Buffer.from(payload, "base64").toString("utf8") : payload
-      );
-    } catch {
-      return reply(400, rpcError(null, -32700, "Parse error"));
+      if (!toolAvailable(tool)) throw new Error(readOnlyMessage);
+      text = await tool.run(checkArgs(tool, params.arguments ?? {}));
+      if (text.length > maxOutputChars + 2000) {
+        text = text.slice(0, maxOutputChars) + "\n\n[Output cut at " + maxOutputChars + " characters]";
+      }
+    } catch (e) {
+      // Tool failures go inside the result (per MCP) so the model can react.
+      text = "Error: " + errorText(e);
+      isError = true;
+    }
+    return isError ? { content: [{ type: "text", text }], isError } : { content: [{ type: "text", text }] };
+  }
+
+  // --- JSON-RPC ---
+
+  const rpcError = (id, code, message, data) => ({
+    jsonrpc: "2.0",
+    id,
+    error: data === undefined ? { code, message } : { code, message, data },
+  });
+
+  async function dispatchLegacy(method, params) {
+    switch (method) {
+      case "initialize":
+        return {
+          protocolVersion: MCP_LEGACY.includes(params?.protocolVersion)
+            ? params.protocolVersion
+            : MCP_LEGACY[0],
+          capabilities,
+          serverInfo,
+          instructions,
+        };
+      case "ping":
+        return {};
+      case "tools/list":
+        return listTools();
+      case "tools/call":
+        return callTool(params);
+      default:
+        throw new RpcError(-32601, "Method not found: " + method);
     }
   }
 
-  // Batches were removed in MCP 2025-06-18, but accepting them costs nothing
-  // and keeps older clients working. Messages run in order.
-  if (Array.isArray(payload)) {
-    if (!payload.length) return reply(400, rpcError(null, -32600, "Invalid Request"));
-    const responses = [];
-    for (const msg of payload) {
-      const response = await handleMessage(msg);
-      if (response) responses.push(response);
+  async function dispatchModern(method, params) {
+    const cache = { ttlMs: LIST_TTL_MS, cacheScope: "private" };
+    switch (method) {
+      case "server/discover":
+        return { supportedVersions: supported, capabilities, instructions, ...cache };
+      case "tools/list":
+        return { ...listTools(), ...cache };
+      case "tools/call":
+        return callTool(params);
+      default:
+        throw new RpcError(-32601, "Method not found: " + method, 404);
     }
-    return responses.length ? reply(200, responses) : ACCEPTED;
   }
 
-  const response = await handleMessage(payload);
-  return response ? reply(200, response) : ACCEPTED;
-}
+  // Handle one legacy JSON-RPC message. Returns null when no reply is due
+  // (notifications, and responses sent by the client).
+  async function handleLegacy(msg) {
+    if (msg === null || typeof msg !== "object" || Array.isArray(msg) || msg.jsonrpc !== "2.0") {
+      return rpcError(null, -32600, "Invalid Request");
+    }
+    if (typeof msg.method !== "string") {
+      return "result" in msg || "error" in msg ? null : rpcError(msg.id ?? null, -32600, "Invalid Request");
+    }
+    if (msg.id === undefined || msg.id === null) return null; // notification
+    try {
+      return { jsonrpc: "2.0", id: msg.id, result: await dispatchLegacy(msg.method, msg.params) };
+    } catch (e) {
+      if (e instanceof RpcError) return rpcError(msg.id, e.code, e.message, e.data);
+      console.error(name + ": internal error:", e);
+      return rpcError(msg.id, -32603, "Internal error");
+    }
+  }
 
-// --- standalone server: `node vault-mcp.js` ------------------------------------------
-// Not used on Scaleway (the platform imports this file and calls handle()).
+  const unsupportedVersion = (requested) =>
+    new RpcError(-32022, "Unsupported protocol version", 400, { supported, requested: String(requested) });
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  import("node:http").then(({ createServer }) => {
-    const port = Number(env.PORT) || 8787;
-    const host = env.HOST || "127.0.0.1";
+  const headerMismatch = (header) =>
+    new RpcError(-32020, "Header mismatch: " + header + " header is missing or does not match the request body", 400);
+
+  // Header values that are not plain ASCII arrive as "=?base64?...?=".
+  function headerValue(raw) {
+    const encoded = /^=\?base64\?(.*)\?=$/.exec(raw ?? "")?.[1];
+    return encoded === undefined ? raw : Buffer.from(encoded, "base64").toString("utf8");
+  }
+
+  // A modern request states everything twice, in the body and in headers, so
+  // that proxies can route without parsing. A copy that disagrees is refused.
+  function checkModern(msg, headers, version) {
+    if (headers["mcp-protocol-version"] !== version) throw headerMismatch("MCP-Protocol-Version");
+    if (!MCP_MODERN.includes(version)) throw unsupportedVersion(version);
+    if (headers["mcp-method"] !== msg.method) throw headerMismatch("Mcp-Method");
+    if (msg.method === "tools/call" && headerValue(headers["mcp-name"]) !== msg.params?.name) {
+      throw headerMismatch("Mcp-Name");
+    }
+  }
+
+  // Handle one modern message: { status, body } with body undefined for 202.
+  async function handleModern(msg, headers, version) {
+    if (msg === null || typeof msg !== "object" || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
+      return { status: 400, body: rpcError(msg?.id ?? null, -32600, "Invalid Request") };
+    }
+    if (msg.id === undefined || msg.id === null) return { status: 202 }; // notification
+    try {
+      checkModern(msg, headers, version);
+      const result = await dispatchModern(msg.method, msg.params);
+      return {
+        status: 200,
+        body: {
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: { resultType: "complete", ...result, _meta: { [MCP_META + "serverInfo"]: serverInfo } },
+        },
+      };
+    } catch (e) {
+      if (e instanceof RpcError) return { status: e.status, body: rpcError(msg.id, e.code, e.message, e.data) };
+      console.error(name + ": internal error:", e);
+      return { status: 200, body: rpcError(msg.id, -32603, "Internal error") };
+    }
+  }
+
+  // --- HTTP ---
+
+  const reply = (status, obj, headers) => ({
+    status,
+    body: obj === undefined ? "" : JSON.stringify(obj),
+    headers: { "Content-Type": "application/json", ...headers },
+  });
+  const ACCEPTED = { status: 202, body: "", headers: {} };
+
+  const digest = (text) => createHash("sha256").update(text).digest();
+
+  function authorized(header) {
+    const presented = /^Bearer\s+(\S+)\s*$/i.exec(header || "")?.[1];
+    return !!presented && timingSafeEqual(digest(presented), digest(apiKey));
+  }
+
+  // One HTTP request, whatever the host: { method, headers, body } in,
+  // { status, headers, body } out. Header names are lower-case. `body` is a
+  // string, an object the host already parsed, or a function that reads it
+  // (so that nothing is read before the key is checked); the function returns
+  // null for a body over BODY_MAX_BYTES.
+  async function route(req) {
+    // Stateless Streamable HTTP: only POST is meaningful.
+    if (req.method !== "POST") return { status: 405, body: "", headers: { Allow: "POST" } };
+
+    // Without a key nobody can authenticate, so say so (and nothing more).
+    if (!apiKey) {
+      console.error(name + ": " + configError);
+      return reply(500, { error: "server misconfigured" });
+    }
+    if (!authorized(req.headers.authorization)) {
+      return reply(401, { error: "unauthorized" }, { "WWW-Authenticate": "Bearer" });
+    }
+    if (configError) return reply(500, { error: "server misconfigured: " + configError });
+
+    let payload = typeof req.body === "function" ? await req.body() : req.body;
+    if (payload === null) return reply(413, { error: "request body too large" });
+    if (typeof payload === "string") {
+      try {
+        payload = JSON.parse(payload);
+      } catch {
+        return reply(400, rpcError(null, -32700, "Parse error"));
+      }
+    }
+
+    // Batches were removed in MCP 2025-06-18, but accepting them costs nothing
+    // and keeps older clients working. Messages run in order.
+    if (Array.isArray(payload)) {
+      if (!payload.length) return reply(400, rpcError(null, -32600, "Invalid Request"));
+      const responses = [];
+      for (const msg of payload) {
+        const response = await handleLegacy(msg);
+        if (response) responses.push(response);
+      }
+      return responses.length ? reply(200, responses) : ACCEPTED;
+    }
+
+    // Which era? A version in `_meta` (or a modern version in the header)
+    // means modern; anything else is a legacy client.
+    const headerVersion = req.headers["mcp-protocol-version"];
+    const meta = payload?.params?._meta;
+    const metaVersion = meta && typeof meta === "object" ? meta[MCP_META + "protocolVersion"] : undefined;
+    if (metaVersion !== undefined || MCP_MODERN.includes(headerVersion)) {
+      const out = await handleModern(payload, req.headers, metaVersion);
+      return out.body ? reply(out.status, out.body) : ACCEPTED;
+    }
+    if (headerVersion !== undefined && !MCP_LEGACY.includes(headerVersion)) {
+      const e = unsupportedVersion(headerVersion);
+      return reply(400, rpcError(payload?.id ?? null, e.code, e.message, e.data));
+    }
+    const response = await handleLegacy(payload);
+    return response ? reply(200, response) : ACCEPTED;
+  }
+
+  // --- hosts ---
+
+  const internalError = (e) => {
+    console.error(name + ": unhandled error:", e);
+    return reply(500, rpcError(null, -32603, "Internal error"));
+  };
+
+  // Scaleway Serverless Functions, and any host with the same event shape:
+  //   event:  { httpMethod, headers, body, isBase64Encoded }
+  //   result: { statusCode, headers, body }
+  async function handle(event) {
+    const e = event || {};
+    let out;
+    try {
+      const headers = {};
+      for (const [k, v] of Object.entries(e.headers || {})) headers[k.toLowerCase()] = String(v);
+      const body =
+        typeof e.body === "string" && e.isBase64Encoded
+          ? Buffer.from(e.body, "base64").toString("utf8")
+          : e.body;
+      out = await route({ method: String(e.httpMethod || e.method || "POST").toUpperCase(), headers, body });
+    } catch (err) {
+      out = internalError(err);
+    }
+    return { statusCode: out.status, body: out.body, headers: out.headers };
+  }
+
+  // Hosts that speak the web standard: (Request) -> Response.
+  async function fetchHandler(request) {
+    let out;
+    try {
+      const body = async () => {
+        const text = await request.text();
+        return Buffer.byteLength(text) > BODY_MAX_BYTES ? null : text;
+      };
+      out = await route({
+        method: request.method.toUpperCase(),
+        headers: Object.fromEntries(request.headers),
+        body,
+      });
+    } catch (err) {
+      out = internalError(err);
+    }
+    return new Response(out.body || null, { status: out.status, headers: out.headers });
+  }
+
+  // Plain HTTP server for `node <server file>`. Put TLS in front of it before
+  // exposing it.
+  async function listen() {
+    const { createServer } = await import("node:http");
+    const port = Number(process.env.PORT) || 8787;
+    const host = process.env.HOST || "127.0.0.1";
     createServer(async (req, res) => {
       try {
         const chunks = [];
         let size = 0;
         for await (const chunk of req) {
           size += chunk.length;
-          if (size > 16 * 1024 * 1024) {
+          if (size > BODY_MAX_BYTES) {
             res.writeHead(413).end();
             req.destroy();
             return;
@@ -1372,8 +1543,35 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         res.destroy();
       }
     }).listen(port, host, () => {
-      console.log("forgejo-vault-mcp " + VERSION + " listening on http://" + host + ":" + port);
-      if (CONFIG_ERROR) console.error("Configuration problem: " + CONFIG_ERROR);
+      console.log(name + " " + version + " listening on http://" + host + ":" + port);
+      if (configError) console.error("Configuration problem: " + configError);
     });
-  });
+  }
+
+  return { handle, fetch: fetchHandler, listen };
 }
+// <<< mcp-core <<<
+
+// --- this server ----------------------------------------------------------------------
+
+const server = mcpServer({
+  name: "forgejo-vault-mcp",
+  title: "Obsidian vault (Forgejo)",
+  version: VERSION,
+  instructions: MCP_INSTRUCTIONS,
+  tools: TOOLS,
+  apiKey: API_KEY,
+  configError: CONFIG_ERROR,
+  maxOutputChars: MAX_OUTPUT_CHARS,
+  readOnly: READONLY,
+  readOnlyMessage: "The vault is read-only (VAULT_READONLY is set)",
+});
+
+// Scaleway Serverless Functions: handler "vault-mcp.handle".
+export const handle = server.handle;
+
+// Hosts that take a web-standard handler: (Request) -> Response.
+export default { fetch: server.fetch };
+
+// Standalone: `node vault-mcp.js`.
+if (isMain(import.meta.url)) server.listen();

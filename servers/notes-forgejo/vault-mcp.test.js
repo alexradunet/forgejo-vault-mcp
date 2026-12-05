@@ -8,6 +8,8 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { runContract } from "../../test-kit/contract.js";
 
 const KEY = "test-key";
 const ROOT = "/api/v1/repos/o/r";
@@ -187,7 +189,7 @@ function makeVault(initial = {}, opts = {}) {
 // --- helpers ----------------------------------------------------------------------
 
 let copies = 0;
-const load = () => import("../vault-mcp.js?copy=" + ++copies); // fresh module state
+const load = () => import("./vault-mcp.js?copy=" + ++copies); // fresh module state
 
 const post = (mod, body, headers = { Authorization: "Bearer " + KEY }) =>
   mod.handle({ httpMethod: "POST", headers, body: typeof body === "string" ? body : JSON.stringify(body) });
@@ -208,6 +210,44 @@ async function call(mod, name, args = {}) {
 }
 
 const fails = (promise, pattern) => assert.rejects(promise, pattern);
+
+// --- the contract every server in this repository passes --------------------------------
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+let contractVault = null;
+runContract({
+  name: "vault",
+  setup: () => {
+    contractVault = makeVault({
+      "a.md": "alpha\n",
+      "Projects/long.md": "line of text\n".repeat(20000),
+      "Journal/2025/01/2025-01-02.md": "entry\n",
+    });
+  },
+  load,
+  upstreamCalls: () => contractVault.log.length,
+  apiKey: KEY,
+  secrets: [KEY, "host-token"],
+  maxOutputChars: 40000,
+  file: join(HERE, "vault-mcp.js"),
+  snapshot: join(HERE, "tools.snapshot.json"),
+  sampleCalls: [
+    { name: "list_files", arguments: {} },
+    { name: "read_note", arguments: { path: "Projects/long.md" } },
+    { name: "read_many", arguments: { paths: ["a.md", "Projects/long.md", "missing.md"] } },
+    { name: "search_vault", arguments: { query: "line", limit: 200 } },
+    { name: "vault_stats", arguments: {} },
+    { name: "recent_journal", arguments: {} },
+    { name: "get_note_history", arguments: { path: "a.md" } },
+    { name: "write_note", arguments: { path: "new.md", content: "x" } },
+    { name: "append_note", arguments: { path: "a.md", content: "more" } },
+    { name: "journal_append", arguments: { content: "today" } },
+    { name: "move_note", arguments: { old_path: "new.md", new_path: "moved.md" } },
+    { name: "create_folder", arguments: { path: "Inbox" } },
+    { name: "delete_note", arguments: { path: "moved.md" } },
+  ],
+  neverIdempotent: ["append_note", "journal_append"],
+});
 
 // --- HTTP + protocol -----------------------------------------------------------------
 
