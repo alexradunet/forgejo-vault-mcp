@@ -1,0 +1,229 @@
+[
+  {
+    "name": "get_playback",
+    "title": "What is playing",
+    "description": "What the Spotify account is playing now: track, artist, album, position, device, volume, shuffle and repeat. Says so when nothing is playing.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "list_playback_devices",
+    "title": "List devices",
+    "description": "Devices Spotify can play on right now, one per line: name, type, whether it is active, volume and id. A device appears only while Spotify is open on it.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "search_music",
+    "title": "Search Spotify",
+    "description": "Search Spotify's catalogue. Returns one result per line with its name, artist and the uri to pass to play_music or queue_track.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "What to look for, e.g. a song title and artist"
+        },
+        "type": {
+          "type": "string",
+          "description": "What to search: track (default), album, artist or playlist"
+        },
+        "limit": {
+          "type": "integer",
+          "description": "Maximum results (default 5, max 10)"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true
+    }
+  },
+  {
+    "name": "play_music",
+    "title": "Play or resume",
+    "description": "Start playing a track, album, artist or playlist (replaces what is playing), or resume paused playback when no uri is given. Returns what was started and where.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "uri": {
+          "type": "string",
+          "description": "Spotify URI or open.spotify.com link of what to play (optional; omit to resume)"
+        },
+        "device": {
+          "type": "string",
+          "description": "Name or id of the device to act on (optional; default: the active device)"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false
+    }
+  },
+  {
+    "name": "pause_playback",
+    "title": "Pause",
+    "description": "Pause playback on the active device. Returns a confirmation.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "Name or id of the device to act on (optional; default: the active device)"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true
+    }
+  },
+  {
+    "name": "skip_track",
+    "title": "Skip track",
+    "description": "Skip to the next track, or back to the previous one. Returns a confirmation.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "direction": {
+          "type": "string",
+          "description": "'next' (default) or 'previous'"
+        },
+        "device": {
+          "type": "string",
+          "description": "Name or id of the device to act on (optional; default: the active device)"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false
+    }
+  },
+  {
+    "name": "set_volume",
+    "title": "Set volume",
+    "description": "Set the playback volume of the active device. Returns the volume that was set.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "percent": {
+          "type": "integer",
+          "description": "Volume from 0 to 100"
+        },
+        "device": {
+          "type": "string",
+          "description": "Name or id of the device to act on (optional; default: the active device)"
+        }
+      },
+      "required": [
+        "percent"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true
+    }
+  },
+  {
+    "name": "queue_track",
+    "title": "Add to queue",
+    "description": "Add one track or episode to the end of the play queue, without interrupting what is playing. Returns a confirmation.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "uri": {
+          "type": "string",
+          "description": "Spotify URI or open.spotify.com link of the track or episode"
+        },
+        "device": {
+          "type": "string",
+          "description": "Name or id of the device to act on (optional; default: the active device)"
+        }
+      },
+      "required": [
+        "uri"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false
+    }
+  },
+  {
+    "name": "transfer_playback",
+    "title": "Move playback to a device",
+    "description": "Move what is playing to another device (see list_playback_devices). Returns a confirmation.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "device": {
+          "type": "string",
+          "description": "Name or id of the device to move playback to"
+        }
+      },
+      "required": [
+        "device"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true
+    }
+  },
+  {
+    "name": "set_playback_mode",
+    "title": "Shuffle and repeat",
+    "description": "Turn shuffle on or off and/or set the repeat mode. Returns what was set.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "shuffle": {
+          "type": "string",
+          "description": "'on' or 'off' (optional)"
+        },
+        "repeat": {
+          "type": "string",
+          "description": "'off', 'track' (repeat this track) or 'context' (repeat the album or playlist) (optional)"
+        },
+        "device": {
+          "type": "string",
+          "description": "Name or id of the device to act on (optional; default: the active device)"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true
+    }
+  }
+]

@@ -9,6 +9,7 @@ Each server in this repository is a stateless [Model Context Protocol](https://m
 | Server | Capability | Application behind it | Status |
 |---|---|---|---|
 | [`notes-forgejo`](servers/notes-forgejo/) | notes | Obsidian vault in a Forgejo / Gitea / Codeberg repository | in use |
+| [`player-spotify`](servers/player-spotify/) | music player | Spotify (Premium) | tested against a fake only |
 
 A *capability* is what the assistant sees (notes, tasks, calendar); the *application* is what you happen to use for it. Two servers of the same capability are meant to offer the same tools, so an assistant works the same way whichever application is behind them. With one server per capability so far, the tool list of `notes-forgejo` ([`tools.snapshot.json`](servers/notes-forgejo/tools.snapshot.json)) is the notes contract; a shared definition gets extracted when a second notes server is written, not before.
 
